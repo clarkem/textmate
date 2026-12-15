@@ -73,8 +73,13 @@ namespace ng
 				size_t _size;
 			};
 
-			struct iterator : public std::iterator<std::bidirectional_iterator_tag, value_t>
+			struct iterator
 			{
+				using iterator_category = std::bidirectional_iterator_tag;
+				using value_type        = storage_t::value_t;
+				using difference_type   = ptrdiff_t;
+				using pointer           = value_type*;
+				using reference         = value_type&;
 				iterator (typename oak::basic_tree_t<size_t, memory_t>::iterator base) : _base(base) { }
 				iterator (iterator const& rhs) : _base(rhs._base) { }
 				iterator& operator= (iterator const& rhs)   { _base = rhs._base; return *this; }
