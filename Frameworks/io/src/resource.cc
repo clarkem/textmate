@@ -13,9 +13,12 @@ namespace path
 		}
 		else if(CFURLRef url = CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, (UInt8 const*)path.data(), path.size(), false))
 		{
-			LSItemInfoRecord info;
-			if(noErr == LSCopyItemInfoForURL(url, kLSRequestTypeCreator, &info))
-				res = info.filetype == kClippingTextType;
+			CFStringRef uti = nullptr;
+			if(CFURLCopyResourcePropertyForKey(url, kCFURLTypeIdentifierKey, &uti, nullptr) && uti)
+			{
+				res = UTTypeConformsTo(uti, CFSTR("com.apple.finder.textclipping"));
+				CFRelease(uti);
+			}
 			CFRelease(url);
 		}
 		return res;
