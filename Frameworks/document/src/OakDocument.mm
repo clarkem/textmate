@@ -23,6 +23,18 @@
 #import <text/newlines.h>
 #import <text/utf8.h>
 #import <io/entries.h>
+#import <lsp/manager.h>
+
+static std::shared_ptr<lsp::client_t> lsp_client_for (OakDocument* doc)
+{
+	if(!doc.path || !doc.fileType)
+		return nullptr;
+	std::string lang_id = lsp::client_t::language_id_for_scope(to_s(doc.fileType));
+	if(lang_id.empty())
+		return nullptr;
+	std::string root = to_s(doc.directory ?: [doc.path stringByDeletingLastPathComponent]);
+	return lsp::manager_t::shared().client_for(root, lang_id);
+}
 #import <file/type.h>
 #import <file/open.h>
 #import <file/save.h>
@@ -880,6 +892,12 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 	self.diskNewlines   = to_ns(encoding.newlines());
 	self.loaded         = YES;
 
+	if(_path && _buffer)
+	{
+		if(auto client = lsp_client_for(self))
+			client->did_open("file://" + to_s(_path), lsp::client_t::language_id_for_scope(to_s(_fileType)), (int)_revision, _buffer->substr(0, _buffer->size()));
+	}
+
 	[self snapshot];
 	[self updateRecentDocumentMenu];
 	self.observeFileSystem = YES;
@@ -1071,6 +1089,8 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 
 	if(_path && _buffer)
 	{
+		if(auto client = lsp_client_for(self))
+			client->did_close("file://" + to_s(_path));
 		document::marks.copy_from_buffer(to_s(_path), *_buffer);
 		if(_onDisk && !self.isDocumentEdited)
 		{
@@ -1173,6 +1193,11 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 {
 	self.savedRevision = _revision;
 	[self snapshot];
+	if(_path)
+	{
+		if(auto client = lsp_client_for(self))
+			client->did_save("file://" + to_s(_path));
+	}
 }
 
 - (BOOL)isDocumentEdited                              { return _revision != _savedRevision && (_onDisk || !(_loaded && _bufferEmpty)); }
@@ -1199,7 +1224,14 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 	else	_undoManager->end_undo_group(ng::convert(*_buffer, to_s(_selection)));
 
 	if(_revision != _buffer->revision())
+	{
 		self.revision = _buffer->revision();
+		if(_path && _buffer)
+		{
+			if(auto client = lsp_client_for(self))
+				client->did_change("file://" + to_s(_path), (int)_revision, _buffer->substr(0, _buffer->size()));
+		}
+	}
 
 	if(self.needsImportDocumentChanges && !_undoManager->in_undo_group())
 		[self importDocumentChanges:self];
