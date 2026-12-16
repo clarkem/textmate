@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>fileTypes</key>
+	<array>
+		<string>ts</string>
+		<string>mts</string>
+		<string>cts</string>
+	</array>
+	<key>name</key>
+	<string>TypeScript</string>
+	<key>patterns</key>
+	<array>
+		<dict>
+			<key>match</key>
+			<string>\b(interface|type|enum|namespace|declare|abstract|implements|readonly|keyof|infer|is|as|satisfies|override|public|private|protected)\b</string>
+			<key>name</key>
+			<string>keyword.other.ts</string>
+		</dict>
+		<dict>
+			<key>match</key>
+			<string>\b(string|number|boolean|any|unknown|never|void|object|symbol|bigint)\b</string>
+			<key>name</key>
+			<string>support.type.primitive.ts</string>
+		</dict>
+		<dict>
+			<key>include</key>
+			<string>source.js</string>
+		</dict>
+	</array>
+	<key>scopeName</key>
+	<string>source.ts</string>
+	<key>uuid</key>
+	<string>B1B64305-B556-48D6-8FB6-16AB54F854E2</string>
+</dict>
+</plist>
