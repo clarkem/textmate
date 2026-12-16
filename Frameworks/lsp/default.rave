@@ -1,0 +1,6 @@
+target "${dirname}" {
+	require cf io plist text
+	headers src/*.h
+	sources src/*.cc
+	tests tests/*.cc
+}
