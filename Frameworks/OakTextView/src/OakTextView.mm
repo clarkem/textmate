@@ -11,6 +11,7 @@
 #import <OakAppKit/NSImage Additions.h>
 #import <OakAppKit/NSMenuItem Additions.h>
 #import <OakAppKit/OakPasteboard.h>
+#import <lsp/diagnostics.h>
 #import <OakAppKit/OakPopOutAnimation.h>
 #import <OakAppKit/OakToolTip.h>
 #import <OakAppKit/OakSound.h>
@@ -355,6 +356,7 @@ struct document_view_t : ng::buffer_api_t
 	size_t end (size_t n) const { return [_document_editor buffer].end(n); }
 	size_t lines () const { return [_document_editor buffer].lines(); }
 	size_t sanitize_index (size_t i) const { return [_document_editor buffer].sanitize_index(i); }
+	size_t index_for_pos (text::pos_t const& pos) const { return [_document_editor buffer].convert(pos); }
 	size_t convert (text::pos_t const& p) const { return [_document_editor buffer].convert(p); }
 	text::pos_t convert (size_t i) const { return [_document_editor buffer].convert(i); }
 	void set_tab_size (size_t i) { _document.tabSize = i; }
@@ -1218,6 +1220,31 @@ doScroll:
 	};
 
 	documentView->draw(ng::context_t(context, _showInvisibles ? documentView->invisibles_map : NULL_STR, [spellingDotImage CGImageForProposedRect:NULL context:[NSGraphicsContext currentContext] hints:nil], foldingDotsFactory), aRect, [self isFlipped], merge(documentView->ranges(), [self markedRanges]), _liveSearchRanges);
+
+	if(NSString* docPath = self.document.path)
+	{
+		auto diags = lsp::diagnostics_store_t::shared().diagnostics_for("file://" + to_s(docPath));
+		for(auto const& d : diags)
+		{
+			NSColor* color = d.severity == 1 ? NSColor.systemRedColor : NSColor.systemOrangeColor;
+			[color setStroke];
+
+			size_t line = static_cast<size_t>(std::max(0, d.range.start.line));
+			size_t col  = static_cast<size_t>(std::max(0, d.range.start.character));
+			size_t end_col = static_cast<size_t>(std::max(d.range.start.character + 1, d.range.end.character));
+			size_t from = documentView->sanitize_index(documentView->index_for_pos(text::pos_t(line, col)));
+			size_t to   = documentView->sanitize_index(documentView->index_for_pos(text::pos_t(line, end_col)));
+			CGRect r = documentView->rect_for_range(from, to);
+			if(!CGRectIsEmpty(r) && NSIntersectsRect(r, aRect))
+			{
+				NSBezierPath* path = [NSBezierPath bezierPath];
+				[path setLineWidth:1.5];
+				[path moveToPoint:NSMakePoint(NSMinX(r), NSMaxY(r) - 1)];
+				[path lineToPoint:NSMakePoint(NSMaxX(r), NSMaxY(r) - 1)];
+				[path stroke];
+			}
+		}
+	}
 }
 
 // =====================

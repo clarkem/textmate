@@ -1,4 +1,5 @@
 #include "manager.h"
+#include "diagnostics.h"
 
 namespace lsp
 {
@@ -39,6 +40,10 @@ namespace lsp
 			return nullptr;
 
 		auto client = std::make_shared<client_t>(cfg->second.command, cfg->second.args, workspace_root);
+		client->set_notification_handler([](std::string const& method, std::string const& json){
+			if(method == "textDocument/publishDiagnostics")
+				diagnostics_store_t::shared().handle_publish_diagnostics(json);
+		});
 		if(!client->start())
 			return nullptr;
 
