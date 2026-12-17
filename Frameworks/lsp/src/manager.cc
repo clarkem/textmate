@@ -182,6 +182,12 @@ namespace lsp
 		if(cfg == _configs.end())
 			return nullptr;
 
+		// Documents ask for a client on every open; do not search PATH again for a missing server each time.
+		auto now = std::chrono::steady_clock::now();
+		auto blocked = _unavailable_until.find(key);
+		if(blocked != _unavailable_until.end() && now < blocked->second)
+			return nullptr;
+
 		auto client = std::make_shared<client_t>(cfg->second.command, cfg->second.args, workspace_root);
 		client->set_notification_handler([](std::string const& method, std::string const& json){
 			if(method == "textDocument/publishDiagnostics")
@@ -189,7 +195,11 @@ namespace lsp
 		});
 
 		if(!client->start())
+		{
+			_unavailable_until[key] = now + std::chrono::seconds(30);
 			return nullptr;
+		}
+		_unavailable_until.erase(key);
 
 		// Installed after start(): the state handler takes _mutex, which we hold here.
 		client->set_state_handler([this, workspace_root, language_id](client_t::state_t state){

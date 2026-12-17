@@ -2,6 +2,7 @@
 #import "GutterView.h"
 #import "OTVStatusBar.h"
 #import <document/OakDocument.h>
+#import <lsp/diagnostics.h>
 #import <file/type.h>
 #import <text/ctype.h>
 #import <text/parse.h>
@@ -40,6 +41,8 @@ static NSString* const kFoldingsColumnIdentifier  = @"foldings";
 	NSMutableArray* bottomAuxiliaryViews;
 
 	IBOutlet NSPanel* tabSizeSelectorPanel;
+
+	std::map<NSUInteger, std::vector<lsp::diagnostic_t>> lspLineDiagnostics; // line → diagnostics starting on that line
 }
 @property (nonatomic, readonly) OTVStatusBar* statusBar;
 @property (nonatomic) SymbolChooser* symbolChooser;
@@ -94,6 +97,9 @@ static NSString* const kFoldingsColumnIdentifier  = @"foldings";
 		OakSetupKeyViewLoop(@[ self, _textView, _statusBar ]);
 
 		self.document = [OakDocument documentWithString:@"" fileType:@"text.plain" customName:@"placeholder"];
+
+		[NSNotificationCenter.defaultCenter addObserver:self selector:@selector(languageServerDidChange:) name:OakDocumentDiagnosticsDidChangeNotification object:nil];
+		[NSNotificationCenter.defaultCenter addObserver:self selector:@selector(languageServerDidChange:) name:OakDocumentLanguageServerStateDidChangeNotification object:nil];
 
 		self.observedKeys = @[ @"selectionString", @"symbol", @"recordingMacro", @"themeUUID" ];
 		for(NSString* keyPath in self.observedKeys)
@@ -175,6 +181,17 @@ static NSString* const kFoldingsColumnIdentifier  = @"foldings";
 
 		if([aName hasPrefix:@"/"] && [[aName stringByDeletingPathExtension] hasSuffix:@" Template"])
 			[image setTemplate:YES];
+
+		if(!image && [aName hasPrefix:@"lsp-"])
+		{
+			// Language server diagnostics use system symbols rather than bundled images
+			if(@available(macos 11.0, *))
+			{
+				NSDictionary* symbols = @{ @"lsp-error": @"xmark.octagon.fill", @"lsp-warning": @"exclamationmark.triangle.fill", @"lsp-info": @"info.circle.fill", @"lsp-hint": @"lightbulb.fill" };
+				image = [NSImage imageWithSystemSymbolName:symbols[aName] ?: @"info.circle.fill" accessibilityDescription:nil];
+				[image setTemplate:YES];
+			}
+		}
 
 		if(image)
 		{
@@ -313,6 +330,7 @@ static NSString* const kFoldingsColumnIdentifier  = @"foldings";
 	}
 
 	[_textView setDocument:self.document];
+	[self languageServerDidChange:nil];
 	[gutterView reloadData:self];
 	[self updateStyle];
 
@@ -685,6 +703,17 @@ static NSString* const kFoldingsColumnIdentifier  = @"foldings";
 
 		if(!gutterImageName.empty())
 			return [self gutterImage:gutterImageName.begin()->second];
+
+		auto const diagnostics = lspLineDiagnostics.find(lineNumber);
+		if(diagnostics != lspLineDiagnostics.end())
+		{
+			int worst = 4;
+			for(auto const& d : diagnostics->second)
+				worst = std::min(worst, std::clamp(d.severity, 1, 4));
+
+			static NSString* const names[] = { @"lsp-error", @"lsp-warning", @"lsp-info", @"lsp-hint" };
+			return [self gutterImage:names[worst - 1]];
+		}
 	}
 	else if([columnIdentifier isEqualToString:kFoldingsColumnIdentifier])
 	{
@@ -699,6 +728,28 @@ static NSString* const kFoldingsColumnIdentifier  = @"foldings";
 }
 
 // =============================
+// ===================
+// = Language Server =
+// ===================
+
+- (void)languageServerDidChange:(NSNotification*)aNotification
+{
+	NSString* uri = self.document.languageServerURI;
+	NSString* changedURI = aNotification.userInfo[@"uri"];
+	if(changedURI && ![changedURI isEqualToString:uri ?: @""])
+		return; // diagnostics for some other document
+
+	lspLineDiagnostics.clear();
+	if(uri)
+	{
+		for(auto const& d : lsp::diagnostics_store_t::shared().diagnostics_for(to_s(uri)))
+			lspLineDiagnostics[std::max(0, d.range.start.line)].push_back(d);
+	}
+
+	_statusBar.languageServerStatus = self.document.languageServerStatus;
+	[NSNotificationCenter.defaultCenter postNotificationName:GVColumnDataSourceDidChange object:self];
+}
+
 // = Bookmark Submenu Delegate =
 // =============================
 
@@ -739,6 +790,17 @@ static NSString* const kFoldingsColumnIdentifier  = @"foldings";
 			else if([type isEqualToString:OakDocumentBookmarkIdentifier])
 				bookmarks.push_back(pos);
 		}];
+
+		if(content.count == 0 && bookmarks.empty())
+		{
+			auto const diagnostics = lspLineDiagnostics.find(lineNumber);
+			if(diagnostics != lspLineDiagnostics.end())
+			{
+				static NSString* const names[] = { @"Error", @"Warning", @"Info", @"Hint" };
+				for(auto const& d : diagnostics->second)
+					[content addObject:[NSString stringWithFormat:@"%@: %@", names[std::clamp(d.severity, 1, 4) - 1], to_ns(d.message)]];
+			}
+		}
 
 		if(content.count == 0)
 		{

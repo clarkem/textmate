@@ -2,6 +2,7 @@
 #define LSP_MANAGER_H_INCLUDED
 
 #include "client.h"
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -55,6 +56,7 @@ namespace lsp
 		std::mutex _mutex;
 		std::map<std::string, server_config_t> _configs;
 		std::map<std::pair<std::string, std::string>, std::shared_ptr<client_t>> _clients;
+		std::map<std::pair<std::string, std::string>, std::chrono::steady_clock::time_point> _unavailable_until; // servers that failed to launch
 		std::function<void(std::string const&, std::string const&, client_t::state_t)> _state_cb;
 	};
 }

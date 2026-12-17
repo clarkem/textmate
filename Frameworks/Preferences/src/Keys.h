@@ -57,6 +57,13 @@ extern NSString* const kUserDefaultsRMateServerPortKey;
 extern NSString* const kRMateServerListenLocalhost;
 extern NSString* const kRMateServerListenRemote;
 
+// ===================
+// = Language Server =
+// ===================
+
+extern NSString* const kUserDefaultsLSPEnabledKey; // BOOL, default YES
+extern NSString* const kUserDefaultsLSPServersKey; // JSON object: {"python": {"command": "pyright-langserver", "args": ["--stdio"]}}
+
 // ================
 // = Registration =
 // ================

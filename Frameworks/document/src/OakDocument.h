@@ -12,6 +12,8 @@ extern NSNotificationName const OakDocumentDidReloadNotification;
 extern NSNotificationName const OakDocumentWillSaveNotification;
 extern NSNotificationName const OakDocumentDidSaveNotification;
 extern NSNotificationName const OakDocumentWillCloseNotification;
+extern NSNotificationName const OakDocumentDiagnosticsDidChangeNotification;        // userInfo[@"uri"]: file URI the diagnostics are for
+extern NSNotificationName const OakDocumentLanguageServerStateDidChangeNotification; // a language server started, stopped or crashed
 extern NSNotificationName const OakDocumentWillShowAlertNotification;
 extern NSString* OakDocumentBookmarkIdentifier;
 
@@ -121,6 +123,13 @@ typedef NS_ENUM(NSInteger, OakDocumentIOResult) {
 // Read from .tm_properties so will update if we change fileType
 @property (nonatomic) NSUInteger tabSize;
 @property (nonatomic) BOOL softTabs;
+
+// Language server (LSP). These are nil unless the document is currently synchronized with a server.
+@property (nonatomic, readonly) NSString* languageServerURI;
+@property (nonatomic, readonly) NSString* languageServerLanguageID;
+@property (nonatomic, readonly) NSString* languageServerWorkspaceRoot;
+@property (nonatomic, readonly) NSString* languageServerStatus; // “Running”, “Restarting…”, “Not installed”, … or nil
+- (void)flushLanguageServerChanges; // send pending edits now; call before issuing requests
 
 - (void)runPrintOperationModalForWindow:(NSWindow*)aWindow fontName:(NSString*)aFontName;
 

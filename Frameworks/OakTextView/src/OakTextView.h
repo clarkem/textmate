@@ -63,6 +63,7 @@ enum OTVFontSmoothing : NSUInteger
 
 - (void)updateDocumentMetadata;
 
+- (IBAction)goToDefinition:(id)sender; // language server (also bound to F12)
 - (IBAction)toggleColumnSelection:(id)sender;
 - (IBAction)toggleMacroRecording:(id)sender;
 - (IBAction)toggleFoldingAtLine:(NSUInteger)lineNumber recursive:(BOOL)flag;

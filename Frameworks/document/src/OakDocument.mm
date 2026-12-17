@@ -24,17 +24,8 @@
 #import <text/utf8.h>
 #import <io/entries.h>
 #import <lsp/manager.h>
-
-static std::shared_ptr<lsp::client_t> lsp_client_for (OakDocument* doc)
-{
-	if(!doc.path || !doc.fileType)
-		return nullptr;
-	std::string lang_id = lsp::client_t::language_id_for_scope(to_s(doc.fileType));
-	if(lang_id.empty())
-		return nullptr;
-	std::string root = to_s(doc.directory ?: [doc.path stringByDeletingLastPathComponent]);
-	return lsp::manager_t::shared().client_for(root, lang_id);
-}
+#import <lsp/diagnostics.h>
+#import <lsp/text_util.h>
 #import <file/type.h>
 #import <file/open.h>
 #import <file/save.h>
@@ -178,6 +169,8 @@ NSNotificationName const OakDocumentWillReloadNotification       = @"OakDocument
 NSNotificationName const OakDocumentDidReloadNotification        = @"OakDocumentDidReloadNotification";
 NSNotificationName const OakDocumentWillSaveNotification         = @"OakDocumentWillSaveNotification";
 NSNotificationName const OakDocumentDidSaveNotification          = @"OakDocumentDidSaveNotification";
+NSNotificationName const OakDocumentDiagnosticsDidChangeNotification            = @"OakDocumentDiagnosticsDidChangeNotification";
+NSNotificationName const OakDocumentLanguageServerStateDidChangeNotification     = @"OakDocumentLanguageServerStateDidChangeNotification";
 NSNotificationName const OakDocumentWillCloseNotification        = @"OakDocumentWillCloseNotification";
 NSNotificationName const OakDocumentWillShowAlertNotification    = @"OakDocumentWillShowAlertNotification";
 NSString* OakDocumentBookmarkIdentifier                          = @"bookmark";
@@ -197,6 +190,17 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 	std::unique_ptr<ng::detail::storage_t> _snapshot;
 	ng::callback_t* _callback;
 
+	// Language server sync (see “Language Server” below)
+	std::shared_ptr<lsp::client_t> _lspClient;
+	std::vector<lsp::client_t::text_change_t> _lspPendingChanges;
+	NSString* _lspURI;
+	NSString* _lspLanguageID;
+	NSString* _lspWorkspaceRoot;
+	int _lspVersion;
+	BOOL _lspOpen;
+	BOOL _lspFullSyncNeeded;
+	BOOL _lspFlushScheduled;
+
 	std::unique_ptr<ng::undo_manager_t> _undoManager;
 	id _fileSystemObserver;
 
@@ -213,6 +217,10 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 @property (nonatomic) BOOL needsImportDocumentChanges;
 @property (nonatomic, readonly) BOOL shouldSniffFileType;
 @property (nonatomic) TMFileReference* fileReference;
+- (void)lspSync;
+- (void)lspClose;
+- (void)lspScheduleFlush;
+- (void)lspBufferWillReplaceFrom:(size_t)from to:(size_t)to buffer:(char const*)buf length:(size_t)len;
 
 @property (nonatomic) BOOL                               observeSCMStatus;
 @property (nonatomic) scm::info_ptr                      scmInfo;
@@ -529,6 +537,7 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 		self.onDisk = _path && access([_path fileSystemRepresentation], F_OK) == 0;
 		if(NSString* fileType = [self sniffFileType])
 			self.fileType = fileType;
+		[self lspSync];
 	}
 
 	[OakDocumentController.sharedInstance update:self];
@@ -544,6 +553,7 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 	{
 		[self setBufferGrammarForCurrentFileType];
 		[self updateSpellingSettings:YES andIndentSettings:YES];
+		[self lspSync];
 	}
 }
 
@@ -892,11 +902,7 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 	self.diskNewlines   = to_ns(encoding.newlines());
 	self.loaded         = YES;
 
-	if(_path && _buffer)
-	{
-		if(auto client = lsp_client_for(self))
-			client->did_open("file://" + to_s(_path), lsp::client_t::language_id_for_scope(to_s(_fileType)), (int)_revision, _buffer->substr(0, _buffer->size()));
-	}
+	[self lspSync];
 
 	[self snapshot];
 	[self updateRecentDocumentMenu];
@@ -1087,10 +1093,10 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 	self.fileReference = nil;
 	[NSNotificationCenter.defaultCenter postNotificationName:OakDocumentWillCloseNotification object:self];
 
+	[self lspClose];
+
 	if(_path && _buffer)
 	{
-		if(auto client = lsp_client_for(self))
-			client->did_close("file://" + to_s(_path));
 		document::marks.copy_from_buffer(to_s(_path), *_buffer);
 		if(_onDisk && !self.isDocumentEdited)
 		{
@@ -1106,6 +1112,198 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 
 	[self deleteBuffer];
 	self.loaded = NO;
+}
+
+// ===================
+// = Language Server =
+// ===================
+
+// Keeps the language server’s view of this document in sync. All edits to the buffer are collected
+// in will_replace (before the change, so positions refer to the old text), converted to LSP positions
+// (zero-based line, UTF-16 column) and sent as one didChange per coalesced batch.
+// The LSP document version is our own counter: TextMate’s revision numbers go back in time on undo.
+
+static BOOL LanguageServerEnabled ()
+{
+	id value = [NSUserDefaults.standardUserDefaults objectForKey:@"lspEnabled"];
+	return value ? [value boolValue] : YES;
+}
+
+static void SetupLanguageServerSupport ()
+{
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		lsp::diagnostics_store_t::shared().set_update_handler([](std::string const& uri){
+			NSString* nsURI = to_ns(uri);
+			dispatch_async(dispatch_get_main_queue(), ^{
+				[NSNotificationCenter.defaultCenter postNotificationName:OakDocumentDiagnosticsDidChangeNotification object:nil userInfo:@{ @"uri": nsURI }];
+			});
+		});
+
+		lsp::manager_t::shared().set_state_handler([](std::string const&, std::string const&, lsp::client_t::state_t){
+			dispatch_async(dispatch_get_main_queue(), ^{
+				[NSNotificationCenter.defaultCenter postNotificationName:OakDocumentLanguageServerStateDidChangeNotification object:nil];
+			});
+		});
+	});
+
+	// User overrides, e.g. {"python": {"command": "pyright-langserver", "args": ["--stdio"]}}
+	static NSString* appliedConfiguration;
+	NSString* json = [NSUserDefaults.standardUserDefaults stringForKey:@"lspServers"];
+	if(json.length && ![json isEqualToString:appliedConfiguration])
+	{
+		appliedConfiguration = json;
+		if(!lsp::manager_t::shared().load_config(to_s(json)))
+			NSLog(@"Ignoring malformed ‘lspServers’ setting (expected a JSON object mapping language ids to {command, args})");
+	}
+}
+
+- (NSString*)languageServerURI           { return _lspOpen ? _lspURI : nil;           }
+- (NSString*)languageServerLanguageID    { return _lspOpen ? _lspLanguageID : nil;    }
+- (NSString*)languageServerWorkspaceRoot { return _lspOpen ? _lspWorkspaceRoot : nil; }
+
+- (NSString*)languageServerStatus
+{
+	if(!LanguageServerEnabled())
+		return nil;
+
+	if(_lspOpen && _lspClient)
+	{
+		switch(_lspClient->state())
+		{
+			case lsp::client_t::state_t::starting: return @"Starting…";
+			case lsp::client_t::state_t::running:  return @"Running";
+			case lsp::client_t::state_t::crashed:  return @"Restarting…";
+			case lsp::client_t::state_t::failed:   return @"Failed";
+			case lsp::client_t::state_t::stopped:  return nil;
+		}
+	}
+
+	if(self.isLoaded && _path && _fileType)
+	{
+		std::string const language = lsp::client_t::language_id_for_scope(to_s(_fileType));
+		if(!language.empty() && !lsp::manager_t::shared().server_available(language))
+			return @"Not installed";
+	}
+	return nil;
+}
+
+- (void)lspSync
+{
+	NSString* language = nil;
+	NSString* uri      = nil;
+	if(LanguageServerEnabled() && self.isLoaded && _buffer && _path && _fileType)
+	{
+		std::string const lang = lsp::client_t::language_id_for_scope(to_s(_fileType));
+		if(!lang.empty())
+		{
+			language = to_ns(lang);
+			uri      = to_ns(lsp::file_uri(to_s(_path)));
+		}
+	}
+
+	if(_lspOpen && (!uri || ![uri isEqualToString:_lspURI] || ![language isEqualToString:_lspLanguageID]))
+		[self lspClose];
+
+	if(!_lspOpen && uri)
+	{
+		SetupLanguageServerSupport();
+
+		std::string const root = lsp::find_workspace_root(to_s(_path));
+		if(auto client = lsp::manager_t::shared().client_for(root, to_s(language)))
+		{
+			_lspClient          = client;
+			_lspURI             = uri;
+			_lspLanguageID      = language;
+			_lspWorkspaceRoot   = to_ns(root);
+			_lspVersion         = 1;
+			_lspFullSyncNeeded  = NO;
+			_lspOpen            = YES; // before capturing the text: every later edit is collected
+			_lspPendingChanges.clear();
+			client->did_open(to_s(uri), to_s(language), _lspVersion, _buffer->substr(0, _buffer->size()));
+		}
+	}
+
+	[NSNotificationCenter.defaultCenter postNotificationName:OakDocumentLanguageServerStateDidChangeNotification object:self];
+}
+
+- (void)lspClose
+{
+	if(!_lspOpen)
+		return;
+
+	_lspClient->did_close(to_s(_lspURI));
+	_lspClient.reset();
+	_lspOpen = NO;
+	_lspURI = _lspLanguageID = _lspWorkspaceRoot = nil;
+	_lspPendingChanges.clear();
+	_lspFullSyncNeeded = NO;
+}
+
+- (void)lspBufferWillReplaceFrom:(size_t)from to:(size_t)to buffer:(char const*)buf length:(size_t)len
+{
+	if(!_lspOpen || !_buffer || _lspFullSyncNeeded || (from == to && len == 0))
+		return;
+
+	if(_lspPendingChanges.size() >= 256)
+	{
+		// Many small edits since the last flush (e.g. a long macro): cheaper to resend everything.
+		_lspPendingChanges.clear();
+		_lspFullSyncNeeded = YES;
+		[self lspScheduleFlush];
+		return;
+	}
+
+	auto position = [&](size_t index) {
+		text::pos_t const pos = _buffer->convert(index);
+		std::string const prefix = _buffer->substr(_buffer->begin(pos.line), index);
+		return lsp::position_t{ (int)pos.line, lsp::byte_to_utf16_offset(prefix, prefix.size()) };
+	};
+
+	lsp::client_t::text_change_t change;
+	change.start = position(from);
+	change.end   = position(to);
+	change.text  = std::string(buf ?: "", len);
+	_lspPendingChanges.push_back(std::move(change));
+
+	[self lspScheduleFlush];
+}
+
+- (void)lspScheduleFlush
+{
+	if(_lspFlushScheduled)
+		return;
+
+	_lspFlushScheduled = YES;
+	__weak OakDocument* weakSelf = self;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		[weakSelf flushLanguageServerChanges];
+	});
+}
+
+- (void)flushLanguageServerChanges
+{
+	_lspFlushScheduled = NO;
+	if(!_lspOpen || !_buffer || (!_lspFullSyncNeeded && _lspPendingChanges.empty()))
+		return;
+
+	++_lspVersion;
+	std::string const uri = to_s(_lspURI);
+	if(_lspFullSyncNeeded)
+	{
+		_lspClient->did_change(uri, _lspVersion, _buffer->substr(0, _buffer->size()));
+	}
+	else
+	{
+		_lspClient->did_change_incremental(uri, _lspVersion, _lspPendingChanges);
+
+		// Our mirror of the text must match the buffer. If it ever does not, resynchronize completely.
+		if(_lspClient->document_size(uri) != _buffer->size())
+			_lspClient->did_change(uri, ++_lspVersion, _buffer->substr(0, _buffer->size()));
+	}
+
+	_lspPendingChanges.clear();
+	_lspFullSyncNeeded = NO;
 }
 
 // ==========================
@@ -1126,6 +1324,7 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 			ng::buffer_t const& buffer = [_self buffer];
 			_should_sniff_file_type = from == std::clamp(from, buffer.begin(0), buffer.eol(0)) && _self.shouldSniffFileType;
 			_file_type = _should_sniff_file_type ? file_type(buffer) : NULL_STR;
+			[_self lspBufferWillReplaceFrom:from to:to buffer:buf length:len];
 		}
 
 		void did_replace (size_t from, size_t to, char const* buf, size_t len)
@@ -1193,10 +1392,14 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 {
 	self.savedRevision = _revision;
 	[self snapshot];
-	if(_path)
+
+	// A save can also mean “Save As…” (new URI) or the first save of an untitled document (now has a URI).
+	NSString* oldURI = _lspURI;
+	[self lspSync];
+	if(_lspOpen && oldURI && [oldURI isEqualToString:_lspURI])
 	{
-		if(auto client = lsp_client_for(self))
-			client->did_save("file://" + to_s(_path));
+		[self flushLanguageServerChanges];
+		_lspClient->did_save(to_s(_lspURI));
 	}
 }
 
@@ -1226,11 +1429,7 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 	if(_revision != _buffer->revision())
 	{
 		self.revision = _buffer->revision();
-		if(_path && _buffer)
-		{
-			if(auto client = lsp_client_for(self))
-				client->did_change("file://" + to_s(_path), (int)_revision, _buffer->substr(0, _buffer->size()));
-		}
+		[self flushLanguageServerChanges];
 	}
 
 	if(self.needsImportDocumentChanges && !_undoManager->in_undo_group())
@@ -1242,6 +1441,7 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 	ng::ranges_t sel = _undoManager->undo();
 	for(OakDocumentEditor* editor in self.documentEditors)
 		editor.selection = sel;
+	[self flushLanguageServerChanges];
 }
 
 - (void)redo
@@ -1249,6 +1449,7 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 	ng::ranges_t sel = _undoManager->redo();
 	for(OakDocumentEditor* editor in self.documentEditors)
 		editor.selection = sel;
+	[self flushLanguageServerChanges];
 }
 
 // We currently store these in buffer_t

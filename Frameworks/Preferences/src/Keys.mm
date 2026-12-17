@@ -30,6 +30,7 @@ static NSDictionary* default_settings ()
 		kUserDefaultsRMateServerPortKey:         @"52698",
 		kUserDefaultsLicenseOwnerKey:            NSFullUserName(),
 		kUserDefaultsLineNumbersKey:             @YES,
+		kUserDefaultsLSPEnabledKey:              @YES,
 		kUserDefaultsCrashReportsContactInfoKey: NSFullUserName() ?: @"Anonymous",
 	};
 }
@@ -97,6 +98,13 @@ NSString* const kUserDefaultsRMateServerPortKey         = @"rmateServerPort";
 
 NSString* const kRMateServerListenLocalhost             = @"localhost";
 NSString* const kRMateServerListenRemote                = @"remote";
+
+// ===================
+// = Language Server =
+// ===================
+
+NSString* const kUserDefaultsLSPEnabledKey              = @"lspEnabled";
+NSString* const kUserDefaultsLSPServersKey              = @"lspServers";
 
 // ================
 // = Registration =

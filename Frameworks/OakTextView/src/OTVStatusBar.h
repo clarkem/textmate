@@ -9,6 +9,7 @@
 @property (nonatomic) NSString* grammarName;
 @property (nonatomic) NSString* symbolName;
 @property (nonatomic) NSString* fileType; // This will update grammarName
+@property (nonatomic) NSString* languageServerStatus; // Shown next to the grammar name, e.g. “Running”
 @property (nonatomic, getter = isRecordingMacro) BOOL recordingMacro;
 @property (nonatomic) BOOL softTabs;
 @property (nonatomic) NSUInteger tabSize;

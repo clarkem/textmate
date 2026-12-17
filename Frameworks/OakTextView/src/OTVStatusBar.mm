@@ -267,8 +267,25 @@ static NSButton* OakCreateImageToggleButton (NSImage* image, NSString* accessibi
 	if(_grammarName == newGrammarName || [_grammarName isEqualToString:newGrammarName])
 		return;
 	_grammarName = newGrammarName;
+	[self updateGrammarPopUpTitle];
+}
+
+- (void)updateGrammarPopUpTitle
+{
+	NSString* title = _grammarName ?: @"(no grammar)";
+	if(_languageServerStatus.length)
+		title = [NSString stringWithFormat:@"%@  ·  LSP: %@", title, _languageServerStatus];
+
 	[self.grammarPopUp.menu removeAllItems];
-	[self.grammarPopUp addItemWithTitle:newGrammarName ?: @"(no grammar)"];
+	[self.grammarPopUp addItemWithTitle:title];
+}
+
+- (void)setLanguageServerStatus:(NSString*)newStatus
+{
+	if(_languageServerStatus == newStatus || [_languageServerStatus isEqualToString:newStatus])
+		return;
+	_languageServerStatus = newStatus;
+	[self updateGrammarPopUpTitle];
 }
 
 - (void)setSymbolName:(NSString*)newSymbolName

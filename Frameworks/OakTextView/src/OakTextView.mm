@@ -12,6 +12,9 @@
 #import <OakAppKit/NSMenuItem Additions.h>
 #import <OakAppKit/OakPasteboard.h>
 #import <lsp/diagnostics.h>
+#import <lsp/manager.h>
+#import <lsp/text_util.h>
+#import <fstream>
 #import <OakAppKit/OakPopOutAnimation.h>
 #import <OakAppKit/OakToolTip.h>
 #import <OakAppKit/OakSound.h>
@@ -509,6 +512,21 @@ private:
 
 	std::vector<std::string> choiceVector;
 
+	// ===================
+	// = Language Server =
+	// ===================
+
+	NSTrackingArea* _lspTrackingArea;
+	NSTimer* _lspHoverTimer;
+	NSPoint _lspHoverPoint;
+	NSPopover* _lspHoverPopover;
+	NSUInteger _lspRequestID;           // bumped to invalidate in-flight hover/completion requests
+	OakChoiceMenu* _lspMenu;
+	std::vector<lsp::completion_item_t> _lspAllItems;
+	std::vector<lsp::completion_item_t> _lspVisibleItems;
+	size_t _lspAnchor;                  // buffer index where the completed word starts
+	std::vector<lsp::location_t> _lspMenuLocations;
+
 	// =================
 	// = Accessibility =
 	// =================
@@ -522,6 +540,15 @@ private:
 - (void)updateSymbol;
 - (void)updateMarkedRanges;
 - (void)redisplayFrom:(size_t)from to:(size_t)to;
+- (void)lspHideHover;
+- (void)lspDismissCompletions;
+- (BOOL)lspBeginCompletion;
+- (BOOL)lspHandleKeyEvent:(NSEvent*)anEvent;
+- (void)lspShowHover:(lsp::hover_t const&)hover diagnostics:(std::vector<lsp::diagnostic_t> const&)diagnostics requestID:(NSUInteger)requestID anchor:(NSRect)anchor;
+- (void)lspShowCompletions:(lsp::completion_list_t const&)list requestID:(NSUInteger)requestID anchor:(size_t)anchor caret:(size_t)caret;
+- (void)lspShowDefinitions:(std::vector<lsp::location_t> const&)locations;
+- (void)lspJumpToLocation:(lsp::location_t const&)location;
+- (IBAction)goToDefinition:(id)sender;
 - (NSImage*)imageForRanges:(ng::ranges_t const&)ranges imageRect:(NSRect*)outRect;
 @property (nonatomic, readonly) ng::ranges_t markedRanges;
 @property (nonatomic) NSDate* lastFlagsChangeDate;
@@ -884,12 +911,17 @@ static std::string shell_quote (std::vector<std::string> paths)
 
 		self.choiceMenu = nil;
 		choiceVector.clear();
+		[self lspDismissCompletions];
+		[self lspHideHover];
 
 		documentView.reset();
 	}
 
 	if(_document = aDocument)
 	{
+		[NSNotificationCenter.defaultCenter removeObserver:self name:OakDocumentDiagnosticsDidChangeNotification object:nil];
+		[NSNotificationCenter.defaultCenter addObserver:self selector:@selector(languageServerDiagnosticsDidChange:) name:OakDocumentDiagnosticsDidChangeNotification object:nil];
+
 		_scmStatus = scm::status::unknown;
 
 		[self willChangeValueForKey:@"themeUUID"];
@@ -1159,6 +1191,515 @@ doScroll:
 	}
 }
 
+// ===================
+// = Language Server =
+// ===================
+
+// Positions: LSP uses zero-based lines and UTF-16 columns, the buffer uses byte offsets.
+
+- (size_t)indexForLanguageServerPosition:(lsp::position_t)position
+{
+	size_t line = std::min<size_t>(std::max(0, position.line), documentView->lines() - 1);
+	size_t bol  = documentView->begin(line);
+	size_t eol  = documentView->eol(line);
+	return bol + lsp::utf16_to_byte_offset(documentView->substr(bol, eol), position.character);
+}
+
+- (lsp::position_t)languageServerPositionForIndex:(size_t)index
+{
+	text::pos_t const pos = documentView->convert(index);
+	std::string const prefix = documentView->substr(documentView->begin(pos.line), index);
+	return lsp::position_t{ (int)pos.line, lsp::byte_to_utf16_offset(prefix, prefix.size()) };
+}
+
+- (std::shared_ptr<lsp::client_t>)languageServerClient
+{
+	OakDocument* document = _document;
+	if(!document.languageServerURI || !documentView)
+		return nullptr;
+
+	auto client = lsp::manager_t::shared().client_for(to_s(document.languageServerWorkspaceRoot), to_s(document.languageServerLanguageID));
+	return client && client->state() == lsp::client_t::state_t::running ? client : nullptr;
+}
+
+- (void)languageServerDiagnosticsDidChange:(NSNotification*)aNotification
+{
+	if([aNotification.userInfo[@"uri"] isEqualToString:_document.languageServerURI ?: @""])
+		[self setNeedsDisplay:YES];
+}
+
+// = Diagnostics =
+
+- (void)drawLanguageServerDiagnosticsInRect:(NSRect)aRect
+{
+	NSString* uri = _document.languageServerURI;
+	if(!uri || !documentView)
+		return;
+
+	auto const diagnostics = lsp::diagnostics_store_t::shared().diagnostics_for(to_s(uri));
+	size_t drawn = 0;
+	for(auto const& d : diagnostics)
+	{
+		if(++drawn > 500)
+			break;
+
+		size_t from = documentView->sanitize_index([self indexForLanguageServerPosition:d.range.start]);
+		size_t to   = documentView->sanitize_index([self indexForLanguageServerPosition:d.range.end]);
+
+		size_t line = documentView->convert(from).line;
+		to = std::min(to, documentView->eol(line)); // multi-line ranges: underline the first line only
+
+		CGRect r;
+		if(to > from)
+		{
+			r = documentView->rect_for_range(from, to);
+		}
+		else
+		{
+			r = documentView->rect_at_index(ng::index_t(from)); // empty range: short mark at the position
+			r.size.width = std::max<CGFloat>(r.size.width, 6);
+		}
+
+		if(CGRectIsEmpty(r) || !NSIntersectsRect(NSInsetRect(r, -2, -2), aRect))
+			continue;
+
+		NSColor* color;
+		switch(d.severity)
+		{
+			case 1:  color = NSColor.systemRedColor;    break;
+			case 2:  color = NSColor.systemOrangeColor; break;
+			case 3:  color = NSColor.systemBlueColor;   break;
+			default: color = NSColor.systemGrayColor;   break;
+		}
+
+		// Squiggly underline
+		NSBezierPath* path = [NSBezierPath bezierPath];
+		CGFloat const baseline = NSMaxY(r) - 1.5;
+		CGFloat x = NSMinX(r);
+		BOOL up = YES;
+		[path moveToPoint:NSMakePoint(x, baseline)];
+		while(x < NSMaxX(r))
+		{
+			x = std::min<CGFloat>(x + 2, NSMaxX(r));
+			[path lineToPoint:NSMakePoint(x, baseline + (up ? -1.5 : 0))];
+			up = !up;
+		}
+		path.lineWidth = 1;
+		[color setStroke];
+		[path stroke];
+	}
+}
+
+// = Hover =
+
+- (void)updateTrackingAreas
+{
+	[super updateTrackingAreas];
+
+	if(_lspTrackingArea)
+		[self removeTrackingArea:_lspTrackingArea];
+
+	_lspTrackingArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseMoved|NSTrackingMouseEnteredAndExited|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect owner:self userInfo:nil];
+	[self addTrackingArea:_lspTrackingArea];
+}
+
+- (void)lspHideHover
+{
+	[_lspHoverTimer invalidate];
+	_lspHoverTimer = nil;
+	++_lspRequestID;
+
+	[_lspHoverPopover close];
+	_lspHoverPopover = nil;
+}
+
+- (void)mouseMoved:(NSEvent*)anEvent
+{
+	[super mouseMoved:anEvent];
+
+	[self lspHideHover];
+	if(!_document.languageServerURI || NSEvent.pressedMouseButtons)
+		return;
+
+	_lspHoverPoint = [self convertPoint:[anEvent locationInWindow] fromView:nil];
+	_lspHoverTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(lspHoverTimerDidFire:) userInfo:nil repeats:NO];
+}
+
+- (void)mouseExited:(NSEvent*)anEvent
+{
+	[super mouseExited:anEvent];
+	[_lspHoverTimer invalidate];
+	_lspHoverTimer = nil;
+}
+
+- (void)lspHoverTimerDidFire:(NSTimer*)aTimer
+{
+	_lspHoverTimer = nil;
+
+	auto client = [self languageServerClient];
+	if(!client || !NSPointInRect(_lspHoverPoint, [self visibleRect]) || !self.window.isKeyWindow)
+		return;
+
+	size_t const index = documentView->index_at_point(_lspHoverPoint).index;
+	if(index >= documentView->eol(documentView->convert(index).line))
+		return; // not over text
+
+	CGRect const anchor = documentView->rect_for_range(index, index + (*documentView)[index].size());
+	lsp::position_t const position = [self languageServerPositionForIndex:index];
+
+	// Diagnostics whose range contains the hovered position (an empty range matches its own position)
+	auto less = [](lsp::position_t const& a, lsp::position_t const& b){ return a.line != b.line ? a.line < b.line : a.character < b.character; };
+	std::vector<lsp::diagnostic_t> hits;
+	for(auto const& d : lsp::diagnostics_store_t::shared().diagnostics_for(to_s(_document.languageServerURI)))
+	{
+		bool isEmpty = !less(d.range.start, d.range.end);
+		if(isEmpty ? !less(position, d.range.start) && !less(d.range.start, position) : (!less(position, d.range.start) && less(position, d.range.end)))
+			hits.push_back(d);
+	}
+
+	[_document flushLanguageServerChanges];
+
+	NSUInteger const requestID = ++_lspRequestID;
+	__weak OakTextView* weakSelf = self;
+	client->hover(to_s(_document.languageServerURI), position, [weakSelf, hits, requestID, anchor](lsp::hover_t const& hover){
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[weakSelf lspShowHover:hover diagnostics:hits requestID:requestID anchor:anchor];
+		});
+	});
+}
+
+- (void)lspShowHover:(lsp::hover_t const&)hover diagnostics:(std::vector<lsp::diagnostic_t> const&)diagnostics requestID:(NSUInteger)requestID anchor:(NSRect)anchor
+{
+	if(requestID != _lspRequestID || (!hover.valid && diagnostics.empty()))
+		return;
+
+	NSFont* font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+	NSMutableAttributedString* content = [[NSMutableAttributedString alloc] init];
+	auto append = [&](NSAttributedString* str){
+		if(content.length)
+			[content appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n\n" attributes:@{ NSFontAttributeName: font }]];
+		[content appendAttributedString:str];
+	};
+
+	for(auto const& d : diagnostics)
+	{
+		static NSString* const names[] = { @"Error", @"Warning", @"Info", @"Hint" };
+		NSString* label = names[std::clamp(d.severity, 1, 4) - 1];
+		NSColor* color  = d.severity == 1 ? NSColor.systemRedColor : (d.severity == 2 ? NSColor.systemOrangeColor : (d.severity == 3 ? NSColor.systemBlueColor : NSColor.secondaryLabelColor));
+
+		NSMutableString* text = [NSMutableString stringWithFormat:@"%@: %@", label, to_ns(d.message)];
+		if(!d.source.empty() || !d.code.empty())
+			[text appendFormat:@"  [%@%@%@]", to_ns(d.source), (!d.source.empty() && !d.code.empty()) ? @" " : @"", to_ns(d.code)];
+
+		NSMutableAttributedString* str = [[NSMutableAttributedString alloc] initWithString:text attributes:@{ NSFontAttributeName: font, NSForegroundColorAttributeName: NSColor.labelColor }];
+		[str addAttribute:NSForegroundColorAttributeName value:color range:NSMakeRange(0, label.length + 1)];
+		append(str);
+	}
+
+	if(hover.valid)
+	{
+		NSAttributedString* str = nil;
+		if(hover.is_markdown)
+		{
+			if(@available(macOS 12.0, *))
+			{
+				NSAttributedStringMarkdownParsingOptions* options = [NSAttributedStringMarkdownParsingOptions new];
+				options.interpretedSyntax = NSAttributedStringMarkdownInterpretedSyntaxInlineOnlyPreservingWhitespace;
+				str = [[NSAttributedString alloc] initWithMarkdownString:to_ns(hover.text) options:options baseURL:nil error:nil];
+			}
+		}
+		if(!str)
+			str = [[NSAttributedString alloc] initWithString:to_ns(hover.text) attributes:@{ NSFontAttributeName: font, NSForegroundColorAttributeName: NSColor.labelColor }];
+		append(str);
+	}
+
+	NSTextField* label = [NSTextField labelWithAttributedString:content];
+	label.preferredMaxLayoutWidth = 520;
+	label.lineBreakMode           = NSLineBreakByWordWrapping;
+	label.maximumNumberOfLines    = 0;
+	NSSize size = label.fittingSize;
+
+	NSView* container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, size.width + 20, size.height + 16)];
+	label.frame = NSMakeRect(10, 8, size.width, size.height);
+	[container addSubview:label];
+
+	NSViewController* viewController = [NSViewController new];
+	viewController.view = container;
+
+	[_lspHoverPopover close];
+	_lspHoverPopover = [NSPopover new];
+	_lspHoverPopover.behavior = NSPopoverBehaviorTransient;
+	_lspHoverPopover.animates = NO;
+	_lspHoverPopover.contentViewController = viewController;
+	[_lspHoverPopover showRelativeToRect:anchor ofView:self preferredEdge:NSRectEdgeMaxY];
+}
+
+// = Completion =
+
+static BOOL IsCompletionWordByte (char ch)
+{
+	unsigned char c = ch;
+	return isalnum(c) || c == '_' || c >= 0x80;
+}
+
+- (BOOL)lspBeginCompletion
+{
+	auto client = [self languageServerClient];
+	if(!client || documentView->ranges().size() != 1 || documentView->ranges().last().min().index != documentView->ranges().last().max().index)
+		return NO;
+
+	size_t const caret = documentView->ranges().last().max().index;
+	size_t const bol   = documentView->begin(documentView->convert(caret).line);
+	std::string const linePrefix = documentView->substr(bol, caret);
+
+	size_t wordStart = linePrefix.size();
+	while(wordStart > 0 && IsCompletionWordByte(linePrefix[wordStart-1]))
+		--wordStart;
+
+	std::string trigger;
+	if(wordStart == linePrefix.size() && !linePrefix.empty() && strchr(".:>/@<\"'#", linePrefix.back()))
+		trigger = std::string(1, linePrefix.back());
+
+	[self lspDismissCompletions];
+	[_document flushLanguageServerChanges];
+
+	NSUInteger const requestID = ++_lspRequestID;
+	size_t const anchor = bol + wordStart;
+	__weak OakTextView* weakSelf = self;
+	client->completion(to_s(_document.languageServerURI), [self languageServerPositionForIndex:caret], trigger, [weakSelf, requestID, anchor, caret](lsp::completion_list_t const& list){
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[weakSelf lspShowCompletions:list requestID:requestID anchor:anchor caret:caret];
+		});
+	});
+	return YES;
+}
+
+- (void)lspShowCompletions:(lsp::completion_list_t const&)list requestID:(NSUInteger)requestID anchor:(size_t)anchor caret:(size_t)caret
+{
+	if(requestID != _lspRequestID || !documentView || documentView->ranges().last().max().index != caret)
+		return; // the user moved on
+
+	if(list.items.empty())
+	{
+		[self handleAction:ng::to_action("complete:") forSelector:@selector(complete:)]; // nothing from the server: word completion
+		return;
+	}
+
+	_lspAllItems = list.items;
+	std::stable_sort(_lspAllItems.begin(), _lspAllItems.end(), [](lsp::completion_item_t const& lhs, lsp::completion_item_t const& rhs){ return lhs.sort_text < rhs.sort_text; });
+	_lspAnchor = anchor;
+
+	if(![self lspFilterCompletions])
+	{
+		[self handleAction:ng::to_action("complete:") forSelector:@selector(complete:)];
+		return;
+	}
+
+	_lspMenu = [OakChoiceMenu new];
+	_lspMenu.font = [NSFont fontWithName:self.font.fontName size:self.font.pointSize * documentView->font_scale_factor()];
+	[self lspReloadCompletionMenu];
+	[_lspMenu showAtTopLeftPoint:[self positionForWindowUnderCaret] forView:self];
+}
+
+// Fills _lspVisibleItems with the items matching what has been typed since the anchor.
+- (BOOL)lspFilterCompletions
+{
+	size_t const caret = documentView->ranges().last().max().index;
+	std::string prefix = caret >= _lspAnchor ? documentView->substr(_lspAnchor, caret) : "";
+	std::transform(prefix.begin(), prefix.end(), prefix.begin(), ::tolower);
+
+	_lspVisibleItems.clear();
+	for(auto const& item : _lspAllItems)
+	{
+		std::string filter = item.filter_text;
+		std::transform(filter.begin(), filter.end(), filter.begin(), ::tolower);
+		if(filter.compare(0, prefix.size(), prefix) == 0)
+			_lspVisibleItems.push_back(item);
+	}
+	return !_lspVisibleItems.empty();
+}
+
+- (void)lspReloadCompletionMenu
+{
+	NSMutableArray* choices = [NSMutableArray array];
+	for(auto const& item : _lspVisibleItems)
+		[choices addObject:item.detail.empty() ? to_ns(item.label) : [NSString stringWithFormat:@"%@    %@", to_ns(item.label), to_ns(item.detail)]];
+
+	_lspMenu.choices     = choices;
+	_lspMenu.choiceIndex = choices.count ? 0 : NSNotFound;
+}
+
+- (void)lspDismissCompletions
+{
+	++_lspRequestID;
+	[_lspMenu close];
+	_lspMenu = nil;
+	_lspAllItems.clear();
+	_lspVisibleItems.clear();
+}
+
+- (void)lspAcceptCompletion
+{
+	NSUInteger const choice = _lspMenu.choiceIndex;
+	if(choice >= _lspVisibleItems.size())
+	{
+		[self lspDismissCompletions];
+		return;
+	}
+
+	lsp::completion_item_t const item = _lspVisibleItems[choice];
+	size_t const caret = documentView->ranges().last().max().index;
+	size_t from = _lspAnchor;
+	if(item.has_edit_range)
+	{
+		size_t editStart = [self indexForLanguageServerPosition:item.edit_range.start];
+		if(editStart <= caret)
+			from = editStart;
+	}
+
+	[self lspDismissCompletions];
+
+	AUTO_REFRESH;
+	documentView->set_ranges(ng::range_t(ng::index_t(from), ng::index_t(caret)));
+	[self insertText:to_ns(item.insert_text) replacementRange:NSMakeRange(NSNotFound, 0)];
+}
+
+// Returns YES when the event was consumed.
+- (BOOL)lspHandleKeyEvent:(NSEvent*)anEvent
+{
+	if(!_lspMenu)
+	{
+		BOOL plainF12 = anEvent.keyCode == 111 && !(anEvent.modifierFlags & (NSEventModifierFlagShift|NSEventModifierFlagControl|NSEventModifierFlagOption|NSEventModifierFlagCommand));
+		if(plainF12 && _document.languageServerURI)
+		{
+			[self goToDefinition:self];
+			return YES;
+		}
+		return NO;
+	}
+
+	NSUInteger event = [_lspMenu didHandleKeyEvent:anEvent];
+	if(event == OakChoiceMenuKeyMovement)
+		return YES;
+
+	if(event == OakChoiceMenuKeyCancel)
+	{
+		[self lspDismissCompletions];
+		return YES;
+	}
+
+	if(event == OakChoiceMenuKeyReturn || event == OakChoiceMenuKeyTab)
+	{
+		if(_lspMenu.choiceIndex == NSNotFound)
+		{
+			[self lspDismissCompletions];
+			return NO; // let Return/Tab do what it normally does
+		}
+		[self lspAcceptCompletion];
+		return YES;
+	}
+
+	{
+		AUTO_REFRESH;
+		[self oldKeyDown:anEvent];
+	}
+
+	size_t const caret = documentView->ranges().last().max().index;
+	BOOL stillTyping = documentView->ranges().size() == 1 && caret >= _lspAnchor && documentView->convert(caret).line == documentView->convert(_lspAnchor).line;
+	if(stillTyping)
+	{
+		std::string const typed = documentView->substr(_lspAnchor, caret);
+		stillTyping = std::all_of(typed.begin(), typed.end(), IsCompletionWordByte);
+	}
+
+	if(stillTyping && [self lspFilterCompletions])
+		[self lspReloadCompletionMenu];
+	else
+		[self lspDismissCompletions];
+	return YES;
+}
+
+// = Go to Definition =
+
+- (IBAction)goToDefinition:(id)sender
+{
+	auto client = [self languageServerClient];
+	if(!client)
+		return (void)NSBeep();
+
+	[_document flushLanguageServerChanges];
+	size_t const caret = documentView->ranges().last().min().index;
+
+	__weak OakTextView* weakSelf = self;
+	client->definition(to_s(_document.languageServerURI), [self languageServerPositionForIndex:caret], [weakSelf](std::vector<lsp::location_t> const& locations){
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[weakSelf lspShowDefinitions:locations];
+		});
+	});
+}
+
+- (void)lspShowDefinitions:(std::vector<lsp::location_t> const&)locations
+{
+	if(locations.empty())
+		return (void)NSBeep();
+
+	if(locations.size() == 1)
+	{
+		[self lspJumpToLocation:locations.front()];
+		return;
+	}
+
+	_lspMenuLocations = locations;
+	NSMenu* menu = [[NSMenu alloc] initWithTitle:@"Definitions"];
+	for(size_t i = 0; i < locations.size(); ++i)
+	{
+		std::string const path = lsp::path_from_uri(locations[i].uri);
+		NSString* title = [NSString stringWithFormat:@"%@:%d", to_ns(path::relative_to(path, to_s(_document.languageServerWorkspaceRoot))), locations[i].range.start.line + 1];
+		NSMenuItem* item = [menu addItemWithTitle:title action:@selector(lspTakeLocationFrom:) keyEquivalent:@""];
+		item.target = self;
+		item.tag    = i;
+	}
+
+	CGRect r = documentView->rect_at_index(documentView->ranges().last().min());
+	[menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(NSMinX(r), NSMaxY(r)) inView:self];
+}
+
+- (void)lspTakeLocationFrom:(NSMenuItem*)sender
+{
+	if(sender.tag >= 0 && (size_t)sender.tag < _lspMenuLocations.size())
+		[self lspJumpToLocation:_lspMenuLocations[sender.tag]];
+}
+
+static std::string LineFromFile (std::string const& path, int line)
+{
+	std::ifstream file(path);
+	std::string text;
+	for(int i = 0; i <= line && std::getline(file, text); ++i)
+		;
+	if(!text.empty() && text.back() == '\r')
+		text.pop_back();
+	return text;
+}
+
+- (void)lspJumpToLocation:(lsp::location_t const&)location
+{
+	if([to_ns(location.uri) isEqualToString:_document.languageServerURI ?: @""])
+	{
+		AUTO_REFRESH;
+		documentView->set_ranges(ng::range_t(ng::index_t(documentView->sanitize_index([self indexForLanguageServerPosition:location.range.start]))));
+		[self ensureSelectionIsInVisibleArea:self];
+		return;
+	}
+
+	std::string const path = lsp::path_from_uri(location.uri);
+	if(path.empty())
+		return (void)NSBeep();
+
+	size_t const column = lsp::utf16_to_byte_offset(LineFromFile(path, location.range.start.line), location.range.start.character);
+	OakDocument* document = [OakDocument documentWithPath:to_ns(path)];
+	[OakDocumentController.sharedInstance showDocument:document andSelect:text::range_t(text::pos_t(location.range.start.line, column)) inProject:nil bringToFront:YES];
+}
+
 // ======================
 // = Generic view stuff =
 // ======================
@@ -1221,30 +1762,7 @@ doScroll:
 
 	documentView->draw(ng::context_t(context, _showInvisibles ? documentView->invisibles_map : NULL_STR, [spellingDotImage CGImageForProposedRect:NULL context:[NSGraphicsContext currentContext] hints:nil], foldingDotsFactory), aRect, [self isFlipped], merge(documentView->ranges(), [self markedRanges]), _liveSearchRanges);
 
-	if(NSString* docPath = self.document.path)
-	{
-		auto diags = lsp::diagnostics_store_t::shared().diagnostics_for("file://" + to_s(docPath));
-		for(auto const& d : diags)
-		{
-			NSColor* color = d.severity == 1 ? NSColor.systemRedColor : NSColor.systemOrangeColor;
-			[color setStroke];
-
-			size_t line = static_cast<size_t>(std::max(0, d.range.start.line));
-			size_t col  = static_cast<size_t>(std::max(0, d.range.start.character));
-			size_t end_col = static_cast<size_t>(std::max(d.range.start.character + 1, d.range.end.character));
-			size_t from = documentView->sanitize_index(documentView->index_for_pos(text::pos_t(line, col)));
-			size_t to   = documentView->sanitize_index(documentView->index_for_pos(text::pos_t(line, end_col)));
-			CGRect r = documentView->rect_for_range(from, to);
-			if(!CGRectIsEmpty(r) && NSIntersectsRect(r, aRect))
-			{
-				NSBezierPath* path = [NSBezierPath bezierPath];
-				[path setLineWidth:1.5];
-				[path moveToPoint:NSMakePoint(NSMinX(r), NSMaxY(r) - 1)];
-				[path lineToPoint:NSMakePoint(NSMaxX(r), NSMaxY(r) - 1)];
-				[path stroke];
-			}
-		}
-	}
+	[self drawLanguageServerDiagnosticsInRect:aRect];
 }
 
 // =====================
@@ -1457,7 +1975,7 @@ doScroll:
 - (BOOL)respondsToSelector:(SEL)aSelector
 {
 	// Do not handle cancelOperation: (as complete:) when caret is not on a word (instead give next responder a chance)
-	if(aSelector == @selector(cancelOperation:) && ng::word_at(*documentView, documentView->ranges().last()).empty())
+	if(aSelector == @selector(cancelOperation:) && ng::word_at(*documentView, documentView->ranges().last()).empty() && !_document.languageServerURI)
 		return NO;
 	return [super respondsToSelector:aSelector];
 }
@@ -2236,6 +2754,10 @@ static void update_menu_key_equivalents (NSMenu* menu, std::multimap<std::string
 
 - (void)realKeyDown:(NSEvent*)anEvent
 {
+	[self lspHideHover];
+	if([self lspHandleKeyEvent:anEvent])
+		return;
+
 	AUTO_REFRESH;
 	if(!_choiceMenu)
 		return [self oldKeyDown:anEvent];
@@ -4161,6 +4683,9 @@ static scope::context_t add_modifiers_to_scope (scope::context_t scope, NSUInteg
 
 - (void)mouseDown:(NSEvent*)anEvent
 {
+	[self lspHideHover];
+	[self lspDismissCompletions];
+
 	if([self.inputContext handleEvent:anEvent] || !documentView || [anEvent type] != NSEventTypeLeftMouseDown || ignoreMouseDown)
 		return (void)(ignoreMouseDown = NO);
 
@@ -4487,7 +5012,12 @@ static scope::context_t add_modifiers_to_scope (scope::context_t scope, NSUInteg
 // ==============
 // = Completion =
 // ==============
-- ACTION(complete);
+- (void)complete:(id)sender
+{
+	// With a language server we ask it first; the stock word completion is the fallback (also when it has nothing)
+	if(![self lspBeginCompletion])
+		[self handleAction:ng::to_action("complete:") forSelector:@selector(complete:)];
+}
 - ACTION(nextCompletion);
 - ACTION(previousCompletion);
 

@@ -596,6 +596,13 @@ namespace lsp
 		return _incremental;
 	}
 
+	size_t client_t::document_size (std::string const& uri) const
+	{
+		std::lock_guard<std::mutex> lock(_mutex);
+		auto it = _open_documents.find(uri);
+		return it == _open_documents.end() ? SIZE_MAX : it->second.text.size();
+	}
+
 	void client_t::did_change_incremental (std::string const& uri, int version, std::vector<text_change_t> const& changes)
 	{
 		document_op([&](std::string& method, std::string& params){

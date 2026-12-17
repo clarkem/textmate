@@ -65,6 +65,10 @@ namespace lsp
 		// Incremental sync. Falls back to a full-document change (computed from the client's
 		// mirror of the text) when the server only supports full sync.
 		bool supports_incremental_sync () const;
+
+		// Size in bytes of the client's mirror of a document, or SIZE_MAX if the document isn't open.
+		// Callers can compare it with their own buffer size to detect a drifted incremental sync.
+		size_t document_size (std::string const& uri) const;
 		void did_change_incremental (std::string const& uri, int version, std::vector<text_change_t> const& changes);
 
 		// ============
