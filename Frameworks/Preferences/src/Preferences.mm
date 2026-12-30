@@ -24,7 +24,9 @@ static NSString* const kMASPreferencesSelectedViewKey = @"MASPreferences Selecte
 - (void)viewWillAppear
 {
 	NSString* viewIdentifier = [NSUserDefaults.standardUserDefaults stringForKey:kMASPreferencesSelectedViewKey];
-	self.selectedViewIdentifier = viewIdentifier ?: self.childViewControllers.firstObject.identifier;
+	if(![self viewControllerForIdentifier:viewIdentifier])
+		viewIdentifier = self.childViewControllers.firstObject.identifier;
+	self.selectedViewIdentifier = viewIdentifier;
 }
 
 - (void)setSelectedViewIdentifier:(NSString*)viewIdentifier

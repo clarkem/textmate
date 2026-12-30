@@ -308,6 +308,8 @@ static void DrawText (std::string const& text, CGRect const& rect, CGFloat basel
 
 - (void)drawRect:(NSRect)aRect
 {
+        NSLog(@"[LNDebug] drawRect aRect=%@ columns=%zu", NSStringFromRect(aRect), columnDataSources.size());
+
 	[self.backgroundColor set];
 	NSRectFill(NSIntersectionRect(aRect, self.frame));
 
@@ -328,6 +330,9 @@ static void DrawText (std::string const& text, CGRect const& rect, CGFloat basel
 	for(CGFloat y = NSMinY(aRect); y < NSMaxY(aRect); )
 	{
 		GVLineRecord record = [self.delegate lineRecordForPosition:y];
+
+                NSLog(@"[LNDebug] loop y=%g rec.line=%lu firstY=%g lastY=%g soft=%lu visibleCols=%zu", y, (unsigned long)record.lineNumber, record.firstY, record.lastY, (unsigned long)record.softlineOffset, [self visibleColumnDataSources].size());
+
 		if(record.lastY <= y || prevLine == std::make_pair(record.lineNumber, record.softlineOffset))
 			break;
 		prevLine = std::make_pair(record.lineNumber, record.softlineOffset);
@@ -342,6 +347,10 @@ static void DrawText (std::string const& text, CGRect const& rect, CGFloat basel
 			if(dataSource.identifier == GVLineNumbersColumnIdentifier.UTF8String)
 			{
 				NSColor* textColor = selectedRow ? self.selectionForegroundColor : self.foregroundColor;
+                                for(NSView* v in self.superview.subviews)
+    NSLog(@"[LNDebug] sibling class=%@ x=%g y=%g w=%g h=%g hidden=%d alpha=%g",
+        NSStringFromClass([v class]), v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height, v.isHidden, v.alphaValue);
+NSLog(@"[LNDebug] self x=%g y=%g w=%g h=%g", self.frame.origin.x, self.frame.origin.y, self.frame.size.width, self.frame.size.height);
 				DrawText(record.softlineOffset == 0 ? std::to_string(record.lineNumber + 1) : "·", columnRect, NSMinY(columnRect) + record.baseline, self.lineNumberFont, textColor);
 			}
 			else if(record.softlineOffset == 0)

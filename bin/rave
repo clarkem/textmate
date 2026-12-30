@@ -1341,6 +1341,87 @@ module Target
     target[:build][:defines]
   end
 
+  def tests(archs, targets)
+    target = archs.values.first
+
+    unless target[:build][:tests]
+      rules = []
+
+      if test_files = target[:tests]
+        required = required_targets(target, targets, include_self: true).map { |a| a[target[:arch]] }.compact
+        test_files = test_files.sort.uniq
+
+        gen_cc   = File.join(target[:builddir], '_GenTest', target[:name], 'tests.cc')
+        test_exe = File.join(target[:builddir], '_Test', target[:name], 'test')
+        runner   = File.join(target[:builddir], '.always-test-' + target[:name])
+
+        rules << {
+          name:         'GenTest',
+          in:           test_files,
+          out:          gen_cc,
+          command:      "#{__dir__}/gen_test $in > $out~ && mv $out~ $out",
+          description:  'Generate tests ‘${out}’…',
+          dependencies: [ "#{__dir__}/gen_test" ],
+        }
+
+        include_dirs = required_targets(target, targets, include_self: true, include_weak: true).map { |a| include_dir(a) }.compact.sort.uniq
+        config = target[:variables].merge(prelude: target[:prelude], inference: target[:inference], include: include_dirs)
+        compile_rule = CompileClang.new('.cc', '.cc', '.o').transform(gen_cc, config, target[:builddir])
+        compile_rule[:order_only] = [ *Array(compile_rule[:order_only]) ]
+        rules << compile_rule
+
+        objects    = required.flat_map { |t| objects(t, targets) } + [ compile_rule[:out] ]
+        frameworks = required.flat_map { |t| t[:frameworks] }.compact.sort.uniq
+        libraries  = required.flat_map { |t| t[:libraries]  }.compact.sort.uniq
+        static, libraries = libraries.partition { |lib| lib =~ /\.a$/ }
+
+        deps = []
+        ln_flags = []
+        required.each do |t|
+          ln_flags += t[:variables]['LN_FLAGS'].split(' ') if t[:variables].include?('LN_FLAGS')
+          deps += t.dig(:inference, 'LN_FLAGS') || []
+        end
+        ln_flags = [ ln_flags.uniq.join(' ') ]
+        deps = deps.uniq.sort
+
+        ln_flags += frameworks.map { |e| "-framework #{e.shellescape}" }
+        ln_flags += libraries.map { |e| "-l#{e.shellescape}" }
+        ln_flags += static
+
+        rules << {
+          name:         'Link',
+          in:           objects.sort.uniq,
+          out:          test_exe,
+          flags:        ln_flags.join(' '),
+          command:      'xcrun --sdk macosx clang -o $out $flags $in',
+          description:  'Link ‘${out}’…',
+          dependencies: deps,
+        }
+
+        rules << {
+          name:         'RunTest',
+          in:           test_exe,
+          out:          runner,
+          label:        target[:identifier],
+          command:      '$in',
+          description:  'Test ‘$label’…',
+          pool:         'console',
+        }
+
+        rules << {
+          name: 'phony',
+          in:   runner,
+          out:  target[:identifier] + '/test',
+        }
+      end
+
+      target[:build][:rules] += rules
+      target[:build][:tests]  = true
+    end
+
+    target[:build][:tests]
+  end
+
   def expand(archs, targets)
     target = archs.values.first
 
@@ -1492,6 +1573,7 @@ if __FILE__ == $PROGRAM_NAME
     Target.runner(archs, targets)
     Target.signature(archs, targets)
     Target.defines(archs, targets)
+    Target.tests(archs, targets)
   end
 
   rules = targets.flat_map do |_, archs|

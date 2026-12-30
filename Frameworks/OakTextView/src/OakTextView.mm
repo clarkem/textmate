@@ -546,9 +546,10 @@ private:
 - (BOOL)lspHandleKeyEvent:(NSEvent*)anEvent;
 - (void)lspShowHover:(lsp::hover_t const&)hover diagnostics:(std::vector<lsp::diagnostic_t> const&)diagnostics requestID:(NSUInteger)requestID anchor:(NSRect)anchor;
 - (void)lspShowCompletions:(lsp::completion_list_t const&)list requestID:(NSUInteger)requestID anchor:(size_t)anchor caret:(size_t)caret;
-- (void)lspShowDefinitions:(std::vector<lsp::location_t> const&)locations;
+- (void)lspShowLocations:(std::vector<lsp::location_t> const&)locations title:(NSString*)title;
 - (void)lspJumpToLocation:(lsp::location_t const&)location;
 - (IBAction)goToDefinition:(id)sender;
+- (IBAction)findReferences:(id)sender;
 - (NSImage*)imageForRanges:(ng::ranges_t const&)ranges imageRect:(NSRect*)outRect;
 @property (nonatomic, readonly) ng::ranges_t markedRanges;
 @property (nonatomic) NSDate* lastFlagsChangeDate;
@@ -1569,10 +1570,12 @@ static BOOL IsCompletionWordByte (char ch)
 {
 	if(!_lspMenu)
 	{
-		BOOL plainF12 = anEvent.keyCode == 111 && !(anEvent.modifierFlags & (NSEventModifierFlagShift|NSEventModifierFlagControl|NSEventModifierFlagOption|NSEventModifierFlagCommand));
-		if(plainF12 && _document.languageServerURI)
+		BOOL isF12 = anEvent.keyCode == 111 && !(anEvent.modifierFlags & (NSEventModifierFlagControl|NSEventModifierFlagOption|NSEventModifierFlagCommand));
+		if(isF12 && _document.languageServerURI)
 		{
-			[self goToDefinition:self];
+			if(anEvent.modifierFlags & NSEventModifierFlagShift)
+					[self findReferences:self];
+			else	[self goToDefinition:self];
 			return YES;
 		}
 		return NO;
@@ -1619,7 +1622,7 @@ static BOOL IsCompletionWordByte (char ch)
 	return YES;
 }
 
-// = Go to Definition =
+// = Go to Definition / Find References =
 
 - (IBAction)goToDefinition:(id)sender
 {
@@ -1633,12 +1636,29 @@ static BOOL IsCompletionWordByte (char ch)
 	__weak OakTextView* weakSelf = self;
 	client->definition(to_s(_document.languageServerURI), [self languageServerPositionForIndex:caret], [weakSelf](std::vector<lsp::location_t> const& locations){
 		dispatch_async(dispatch_get_main_queue(), ^{
-			[weakSelf lspShowDefinitions:locations];
+			[weakSelf lspShowLocations:locations title:@"Definitions"];
 		});
 	});
 }
 
-- (void)lspShowDefinitions:(std::vector<lsp::location_t> const&)locations
+- (IBAction)findReferences:(id)sender
+{
+	auto client = [self languageServerClient];
+	if(!client)
+		return (void)NSBeep();
+
+	[_document flushLanguageServerChanges];
+	size_t const caret = documentView->ranges().last().min().index;
+
+	__weak OakTextView* weakSelf = self;
+	client->references(to_s(_document.languageServerURI), [self languageServerPositionForIndex:caret], [weakSelf](std::vector<lsp::location_t> const& locations){
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[weakSelf lspShowLocations:locations title:@"References"];
+		});
+	});
+}
+
+- (void)lspShowLocations:(std::vector<lsp::location_t> const&)locations title:(NSString*)title
 {
 	if(locations.empty())
 		return (void)NSBeep();
@@ -1650,12 +1670,12 @@ static BOOL IsCompletionWordByte (char ch)
 	}
 
 	_lspMenuLocations = locations;
-	NSMenu* menu = [[NSMenu alloc] initWithTitle:@"Definitions"];
+	NSMenu* menu = [[NSMenu alloc] initWithTitle:title];
 	for(size_t i = 0; i < locations.size(); ++i)
 	{
 		std::string const path = lsp::path_from_uri(locations[i].uri);
-		NSString* title = [NSString stringWithFormat:@"%@:%d", to_ns(path::relative_to(path, to_s(_document.languageServerWorkspaceRoot))), locations[i].range.start.line + 1];
-		NSMenuItem* item = [menu addItemWithTitle:title action:@selector(lspTakeLocationFrom:) keyEquivalent:@""];
+		NSString* itemTitle = [NSString stringWithFormat:@"%@:%d", to_ns(path::relative_to(path, to_s(_document.languageServerWorkspaceRoot))), locations[i].range.start.line + 1];
+		NSMenuItem* item = [menu addItemWithTitle:itemTitle action:@selector(lspTakeLocationFrom:) keyEquivalent:@""];
 		item.target = self;
 		item.tag    = i;
 	}

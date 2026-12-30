@@ -12,7 +12,7 @@
 @implementation LSPPreferences
 - (id)init
 {
-	if(self = [super initWithNibName:nil label:@"Language Server" image:[NSImage imageNamed:NSImageNameAdvanced]])
+	if(self = [super initWithNibName:nil label:@"Language Servers" image:[NSImage imageNamed:NSImageNameAdvanced]])
 	{
 		self.defaultsProperties = @{
 			@"lspEnabled": kUserDefaultsLSPEnabledKey,
@@ -57,8 +57,8 @@
 		@[ NSGridCell.emptyContentView,         validationLabel ],
 	]];
 
-	self.view = OakSetupGridViewWithSeparators(gridView, { 1 });
 	[gridView cellAtColumnIndex:1 rowIndex:2].xPlacement = NSGridCellPlacementFill;
+	self.view = OakSetupGridViewWithSeparators(gridView, { 1 });
 
 	[enabledCheckBox bind:NSValueBinding toObject:self withKeyPath:@"lspEnabled" options:nil];
 }

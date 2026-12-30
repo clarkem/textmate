@@ -26,6 +26,7 @@
 #import <SoftwareUpdate/SoftwareUpdate.h>
 #import <document/OakDocument.h>
 #import <document/OakDocumentController.h>
+#import <lsp/manager.h>
 #import <bundles/query.h>
 #import <io/path.h>
 #import <regexp/glob.h>
@@ -616,6 +617,11 @@ BOOL HasDocumentWindow (NSArray* windows)
 	[OakCommitWindowServer sharedInstance]; // Setup server
 
 	self.didFinishLaunching = YES;
+}
+
+- (void)applicationWillTerminate:(NSNotification*)aNotification
+{
+	lsp::manager_t::shared().shutdown_all();
 }
 
 - (void)applicationWillResignActive:(NSNotification*)aNotification
