@@ -3,6 +3,7 @@
 #import "OakDocumentView.h" // addAuxiliaryView:atEdge: signature
 #import "OakCommandRefresh.h"
 #import "LiveSearchView.h"
+#import "LSPProblemsController.h"
 #import "OTVHUD.h"
 #import <OakCommand/OakCommand.h>
 #import <OakAppKit/OakAppKit.h>
@@ -15,6 +16,7 @@
 #import <lsp/manager.h>
 #import <lsp/text_util.h>
 #import <fstream>
+#import <objc/runtime.h>
 #import <OakAppKit/OakPopOutAnimation.h>
 #import <OakAppKit/OakToolTip.h>
 #import <OakAppKit/OakSound.h>
@@ -520,7 +522,9 @@ private:
 	NSTimer* _lspHoverTimer;
 	NSPoint _lspHoverPoint;
 	NSPopover* _lspHoverPopover;
-	NSUInteger _lspRequestID;           // bumped to invalidate in-flight hover/completion requests
+	NSUInteger _lspRequestID;           // bumped to invalidate in-flight hover requests
+	NSUInteger _lspCompletionRequestID; // separate from hover, so moving the mouse does not cancel a completion
+	NSUInteger _lspNavigationRequestID; // bumped by key presses, so a late definition/references result is dropped
 	OakChoiceMenu* _lspMenu;
 	std::vector<lsp::completion_item_t> _lspAllItems;
 	std::vector<lsp::completion_item_t> _lspVisibleItems;
@@ -1237,9 +1241,14 @@ doScroll:
 	if(!uri || !documentView)
 		return;
 
-	auto const diagnostics = lsp::diagnostics_store_t::shared().diagnostics_for(to_s(uri));
+	// Diagnostics the server computed for an older version no longer match the text: hide them until the
+	// server publishes for the current version. A version of -1 means the server did not report one.
+	lsp::diagnostics_store_t::snapshot_t const snapshot = lsp::diagnostics_store_t::shared().snapshot(to_s(uri));
+	if(snapshot.version >= 0 && snapshot.version != _document.languageServerVersion)
+		return;
+
 	size_t drawn = 0;
-	for(auto const& d : diagnostics)
+	for(auto const& d : snapshot.diagnostics)
 	{
 		if(++drawn > 500)
 			break;
@@ -1363,8 +1372,9 @@ doScroll:
 	NSUInteger const requestID = ++_lspRequestID;
 	__weak OakTextView* weakSelf = self;
 	client->hover(to_s(_document.languageServerURI), position, [weakSelf, hits, requestID, anchor](lsp::hover_t const& hover){
+		lsp::hover_t const copy = hover; // the argument dies when this callback returns; the block runs later
 		dispatch_async(dispatch_get_main_queue(), ^{
-			[weakSelf lspShowHover:hover diagnostics:hits requestID:requestID anchor:anchor];
+			[weakSelf lspShowHover:copy diagnostics:hits requestID:requestID anchor:anchor];
 		});
 	});
 }
@@ -1464,12 +1474,13 @@ static BOOL IsCompletionWordByte (char ch)
 	[self lspDismissCompletions];
 	[_document flushLanguageServerChanges];
 
-	NSUInteger const requestID = ++_lspRequestID;
+	NSUInteger const requestID = ++_lspCompletionRequestID;
 	size_t const anchor = bol + wordStart;
 	__weak OakTextView* weakSelf = self;
 	client->completion(to_s(_document.languageServerURI), [self languageServerPositionForIndex:caret], trigger, [weakSelf, requestID, anchor, caret](lsp::completion_list_t const& list){
+		lsp::completion_list_t const copy = list; // the argument dies when this callback returns; the block runs later
 		dispatch_async(dispatch_get_main_queue(), ^{
-			[weakSelf lspShowCompletions:list requestID:requestID anchor:anchor caret:caret];
+			[weakSelf lspShowCompletions:copy requestID:requestID anchor:anchor caret:caret];
 		});
 	});
 	return YES;
@@ -1477,7 +1488,7 @@ static BOOL IsCompletionWordByte (char ch)
 
 - (void)lspShowCompletions:(lsp::completion_list_t const&)list requestID:(NSUInteger)requestID anchor:(size_t)anchor caret:(size_t)caret
 {
-	if(requestID != _lspRequestID || !documentView || documentView->ranges().last().max().index != caret)
+	if(requestID != _lspCompletionRequestID || !documentView || documentView->ranges().last().max().index != caret)
 		return; // the user moved on
 
 	if(list.items.empty())
@@ -1502,18 +1513,24 @@ static BOOL IsCompletionWordByte (char ch)
 	[_lspMenu showAtTopLeftPoint:[self positionForWindowUnderCaret] forView:self];
 }
 
+// ASCII-only lowercase. ::tolower is undefined for bytes >= 0x80 (UTF-8 text), so it is not used.
+static char AsciiLower (char c)
+{
+	return c >= 'A' && c <= 'Z' ? char(c + ('a' - 'A')) : c;
+}
+
 // Fills _lspVisibleItems with the items matching what has been typed since the anchor.
 - (BOOL)lspFilterCompletions
 {
 	size_t const caret = documentView->ranges().last().max().index;
 	std::string prefix = caret >= _lspAnchor ? documentView->substr(_lspAnchor, caret) : "";
-	std::transform(prefix.begin(), prefix.end(), prefix.begin(), ::tolower);
+	std::transform(prefix.begin(), prefix.end(), prefix.begin(), AsciiLower);
 
 	_lspVisibleItems.clear();
 	for(auto const& item : _lspAllItems)
 	{
 		std::string filter = item.filter_text;
-		std::transform(filter.begin(), filter.end(), filter.begin(), ::tolower);
+		std::transform(filter.begin(), filter.end(), filter.begin(), AsciiLower);
 		if(filter.compare(0, prefix.size(), prefix) == 0)
 			_lspVisibleItems.push_back(item);
 	}
@@ -1532,11 +1549,52 @@ static BOOL IsCompletionWordByte (char ch)
 
 - (void)lspDismissCompletions
 {
-	++_lspRequestID;
+	++_lspCompletionRequestID;
 	[_lspMenu close];
 	_lspMenu = nil;
 	_lspAllItems.clear();
 	_lspVisibleItems.clear();
+}
+
+// Plain text for an LSP snippet: keeps the default text of ${n:text}, drops tab stops ($n, ${n}, $0) and
+// unescapes \x. Stopgap until snippets are expanded by TextMate's snippet engine; nested placeholders are not handled.
+static std::string PlainTextFromSnippet (std::string const& snippet)
+{
+	auto isDigit = [](char c){ return c >= '0' && c <= '9'; };
+
+	std::string out;
+	for(size_t i = 0; i < snippet.size(); ++i)
+	{
+		char const ch = snippet[i];
+		if(ch == '\\' && i + 1 < snippet.size())
+		{
+			out += snippet[++i];
+		}
+		else if(ch == '$' && i + 1 < snippet.size() && snippet[i+1] == '{')
+		{
+			size_t const end = snippet.find('}', i + 2);
+			if(end == std::string::npos)
+			{
+				out += ch;
+				continue;
+			}
+			std::string const inner = snippet.substr(i + 2, end - (i + 2));
+			size_t const colon = inner.find(':');
+			if(colon != std::string::npos)
+				out += inner.substr(colon + 1);
+			i = end;
+		}
+		else if(ch == '$' && i + 1 < snippet.size() && isDigit(snippet[i+1]))
+		{
+			while(i + 1 < snippet.size() && isDigit(snippet[i+1]))
+				++i;
+		}
+		else
+		{
+			out += ch;
+		}
+	}
+	return out;
 }
 
 - (void)lspAcceptCompletion
@@ -1562,7 +1620,8 @@ static BOOL IsCompletionWordByte (char ch)
 
 	AUTO_REFRESH;
 	documentView->set_ranges(ng::range_t(ng::index_t(from), ng::index_t(caret)));
-	[self insertText:to_ns(item.insert_text) replacementRange:NSMakeRange(NSNotFound, 0)];
+	std::string const text = item.is_snippet ? PlainTextFromSnippet(item.insert_text) : item.insert_text;
+	[self insertText:to_ns(text) replacementRange:NSMakeRange(NSNotFound, 0)];
 }
 
 // Returns YES when the event was consumed.
@@ -1633,10 +1692,14 @@ static BOOL IsCompletionWordByte (char ch)
 	[_document flushLanguageServerChanges];
 	size_t const caret = documentView->ranges().last().min().index;
 
+	NSUInteger const requestID = ++_lspNavigationRequestID;
 	__weak OakTextView* weakSelf = self;
-	client->definition(to_s(_document.languageServerURI), [self languageServerPositionForIndex:caret], [weakSelf](std::vector<lsp::location_t> const& locations){
+	client->definition(to_s(_document.languageServerURI), [self languageServerPositionForIndex:caret], [weakSelf, requestID](std::vector<lsp::location_t> const& locations){
+		std::vector<lsp::location_t> const copy = locations; // the argument dies when this callback returns; the block runs later
 		dispatch_async(dispatch_get_main_queue(), ^{
-			[weakSelf lspShowLocations:locations title:@"Definitions"];
+			OakTextView* view = weakSelf;
+			if(view && requestID == view->_lspNavigationRequestID) // a key was pressed since the request: drop the result
+				[view lspShowLocations:copy title:@"Definitions"];
 		});
 	});
 }
@@ -1650,10 +1713,14 @@ static BOOL IsCompletionWordByte (char ch)
 	[_document flushLanguageServerChanges];
 	size_t const caret = documentView->ranges().last().min().index;
 
+	NSUInteger const requestID = ++_lspNavigationRequestID;
 	__weak OakTextView* weakSelf = self;
-	client->references(to_s(_document.languageServerURI), [self languageServerPositionForIndex:caret], [weakSelf](std::vector<lsp::location_t> const& locations){
+	client->references(to_s(_document.languageServerURI), [self languageServerPositionForIndex:caret], [weakSelf, requestID](std::vector<lsp::location_t> const& locations){
+		std::vector<lsp::location_t> const copy = locations; // the argument dies when this callback returns; the block runs later
 		dispatch_async(dispatch_get_main_queue(), ^{
-			[weakSelf lspShowLocations:locations title:@"References"];
+			OakTextView* view = weakSelf;
+			if(view && requestID == view->_lspNavigationRequestID) // a key was pressed since the request: drop the result
+				[view lspShowLocations:copy title:@"References"];
 		});
 	});
 }
@@ -1701,6 +1768,30 @@ static std::string LineFromFile (std::string const& path, int line)
 	return text;
 }
 
+// Toggles the problems list docked under this editor. Reached through the responder chain from the Window menu.
+- (IBAction)showProblems:(id)sender
+{
+	OakDocumentView* docView = (OakDocumentView*)self.enclosingScrollView.superview;
+	if(![docView isKindOfClass:[OakDocumentView class]])
+		return (void)NSBeep();
+
+	static char const kProblemsPanelKey = 0;
+	LSPProblemsController* panel = objc_getAssociatedObject(docView, &kProblemsPanelKey);
+	if(panel.superview) // already docked: hide it
+	{
+		[docView removeAuxiliaryView:panel];
+		return;
+	}
+
+	if(!panel)
+	{
+		panel = [[LSPProblemsController alloc] initWithFrame:NSZeroRect];
+		objc_setAssociatedObject(docView, &kProblemsPanelKey, panel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	}
+	[panel reload];
+	[docView addAuxiliaryView:panel atEdge:NSMinYEdge];
+}
+
 - (void)lspJumpToLocation:(lsp::location_t const&)location
 {
 	if([to_ns(location.uri) isEqualToString:_document.languageServerURI ?: @""])
@@ -1715,9 +1806,16 @@ static std::string LineFromFile (std::string const& path, int line)
 	if(path.empty())
 		return (void)NSBeep();
 
-	size_t const column = lsp::utf16_to_byte_offset(LineFromFile(path, location.range.start.line), location.range.start.character);
-	OakDocument* document = [OakDocument documentWithPath:to_ns(path)];
-	[OakDocumentController.sharedInstance showDocument:document andSelect:text::range_t(text::pos_t(location.range.start.line, column)) inProject:nil bringToFront:YES];
+	// Reading the target file can be slow: read it off the main thread, then open the document on the main thread.
+	int const line      = location.range.start.line;
+	int const character = location.range.start.character;
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		size_t const column = lsp::utf16_to_byte_offset(LineFromFile(path, line), character);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			OakDocument* document = [OakDocument documentWithPath:to_ns(path)];
+			[OakDocumentController.sharedInstance showDocument:document andSelect:text::range_t(text::pos_t(line, column)) inProject:nil bringToFront:YES];
+		});
+	});
 }
 
 // ======================
@@ -2775,6 +2873,7 @@ static void update_menu_key_equivalents (NSMenu* menu, std::multimap<std::string
 - (void)realKeyDown:(NSEvent*)anEvent
 {
 	[self lspHideHover];
+	++_lspNavigationRequestID;
 	if([self lspHandleKeyEvent:anEvent])
 		return;
 

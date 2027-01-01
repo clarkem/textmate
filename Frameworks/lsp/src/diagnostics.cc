@@ -21,6 +21,8 @@ namespace lsp
 		if(uri.empty())
 			return;
 
+		int const version = params["version"].integer(-1); // optional: the document version this publish refers to
+
 		std::vector<diagnostic_t> diags;
 		for(auto const& v : params["diagnostics"].array)
 		{
@@ -49,6 +51,7 @@ namespace lsp
 		{
 			std::lock_guard<std::mutex> lock(_mutex);
 			_by_uri[uri] = std::move(diags);
+			_version_by_uri[uri] = version;
 			cb = _update_cb;
 		}
 
@@ -70,10 +73,34 @@ namespace lsp
 		{
 			std::lock_guard<std::mutex> lock(_mutex);
 			had = _by_uri.erase(uri) > 0;
+			_version_by_uri.erase(uri);
 			cb = _update_cb;
 		}
 		if(had && cb)
 			cb(uri);
+	}
+
+	std::vector<std::string> diagnostics_store_t::uris_with_diagnostics ()
+	{
+		std::lock_guard<std::mutex> lock(_mutex);
+		std::vector<std::string> result;
+		for(auto const& pair : _by_uri) // std::map keeps the keys sorted
+			if(!pair.second.empty())
+				result.push_back(pair.first);
+		return result;
+	}
+
+	diagnostics_store_t::snapshot_t diagnostics_store_t::snapshot (std::string const& uri)
+	{
+		std::lock_guard<std::mutex> lock(_mutex);
+		snapshot_t result;
+		auto it = _by_uri.find(uri);
+		if(it != _by_uri.end())
+			result.diagnostics = it->second;
+		auto vit = _version_by_uri.find(uri);
+		if(vit != _version_by_uri.end())
+			result.version = vit->second;
+		return result;
 	}
 
 	int diagnostics_store_t::worst_severity (std::string const& uri)

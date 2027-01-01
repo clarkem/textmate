@@ -1125,11 +1125,13 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 // (zero-based line, UTF-16 column) and sent as one didChange per coalesced batch.
 // The LSP document version is our own counter: TextMate’s revision numbers go back in time on undo.
 
+static NSString* const kUserDefaultsLSPEnabledDefaultsKey = @"lspEnabled"; // must match kUserDefaultsLSPEnabledKey in Preferences/Keys.h
+
 static BOOL LanguageServerEnabledForSettings (settings_t const& settings)
 {
 	if(settings.has(kSettingsLSPEnabledKey))
 		return settings.get(kSettingsLSPEnabledKey, true) ? YES : NO;
-	id value = [NSUserDefaults.standardUserDefaults objectForKey:@"lspEnabled"];
+	id value = [NSUserDefaults.standardUserDefaults objectForKey:kUserDefaultsLSPEnabledDefaultsKey];
 	return value ? [value boolValue] : YES;
 }
 
@@ -1198,6 +1200,7 @@ static void FlattenDocumentSymbols (std::vector<lsp::document_symbol_t> const& s
 - (NSString*)languageServerURI           { return _lspOpen ? _lspURI : nil;           }
 - (NSString*)languageServerLanguageID    { return _lspOpen ? _lspLanguageID : nil;    }
 - (NSString*)languageServerWorkspaceRoot { return _lspOpen ? _lspWorkspaceRoot : nil; }
+- (int)languageServerVersion             { return _lspOpen ? _lspVersion : 0;        }
 
 - (NSString*)languageServerStatus
 {
@@ -1450,6 +1453,8 @@ static void FlattenDocumentSymbols (std::vector<lsp::document_symbol_t> const& s
 	_lspPendingChanges.clear();
 	_lspFullSyncNeeded = NO;
 	[self lspScheduleMetadataRefresh];
+	// The text version changed: let the views drop diagnostics that no longer match it.
+	[NSNotificationCenter.defaultCenter postNotificationName:OakDocumentDiagnosticsDidChangeNotification object:nil userInfo:@{ @"uri": _lspURI }];
 }
 
 // ==========================
@@ -1540,9 +1545,9 @@ static void FlattenDocumentSymbols (std::vector<lsp::document_symbol_t> const& s
 	[self snapshot];
 
 	// A save can also mean “Save As…” (new URI) or the first save of an untitled document (now has a URI).
-	NSString* oldURI = _lspURI;
+	// After a URI change lspSync sends didOpen with the saved text; servers that act on save still need didSave.
 	[self lspSync];
-	if(_lspOpen && oldURI && [oldURI isEqualToString:_lspURI])
+	if(_lspOpen)
 	{
 		[self flushLanguageServerChanges];
 		_lspClient->did_save(to_s(_lspURI));

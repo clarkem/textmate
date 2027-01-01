@@ -742,7 +742,11 @@ static NSString* const kFoldingsColumnIdentifier  = @"foldings";
 	lspLineDiagnostics.clear();
 	if(uri)
 	{
-		for(auto const& d : lsp::diagnostics_store_t::shared().diagnostics_for(to_s(uri)))
+		// Diagnostics for an older version of the text would land on the wrong lines: leave them out until the server
+			// publishes for the current version (the same rule the text view uses for its squiggles).
+			lsp::diagnostics_store_t::snapshot_t const snapshot = lsp::diagnostics_store_t::shared().snapshot(to_s(uri));
+			if(snapshot.version < 0 || snapshot.version == self.document.languageServerVersion)
+				for(auto const& d : snapshot.diagnostics)
 			lspLineDiagnostics[std::max(0, d.range.start.line)].push_back(d);
 	}
 

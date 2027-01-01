@@ -128,6 +128,7 @@ typedef NS_ENUM(NSInteger, OakDocumentIOResult) {
 @property (nonatomic, readonly) NSString* languageServerURI;
 @property (nonatomic, readonly) NSString* languageServerLanguageID;
 @property (nonatomic, readonly) NSString* languageServerWorkspaceRoot;
+@property (nonatomic, readonly) int languageServerVersion; // version of the text the server has been sent; matches publishes for it
 @property (nonatomic, readonly) NSString* languageServerStatus; // “Running”, “Restarting…”, “Not installed”, … or nil
 - (void)flushLanguageServerChanges; // send pending edits now; call before issuing requests
 

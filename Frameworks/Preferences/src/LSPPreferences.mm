@@ -96,4 +96,24 @@
 {
 	return [self saveServersJSON];
 }
+
+// Save the overrides when the window closes, even if the text view still has focus.
+- (void)viewDidAppear
+{
+	[super viewDidAppear];
+	[NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowWillCloseNotification object:nil];
+	[NSNotificationCenter.defaultCenter addObserver:self selector:@selector(saveServersOnWindowClose:) name:NSWindowWillCloseNotification object:self.view.window];
+}
+
+- (void)viewWillDisappear
+{
+	[NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowWillCloseNotification object:nil];
+	[self saveServersJSON];
+	[super viewWillDisappear];
+}
+
+- (void)saveServersOnWindowClose:(NSNotification*)aNotification
+{
+	[self saveServersJSON];
+}
 @end

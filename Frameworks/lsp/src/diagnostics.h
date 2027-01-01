@@ -41,6 +41,17 @@ namespace lsp
 		// Accepts either a full JSON-RPC notification or just its "params" object.
 		void handle_publish_diagnostics (std::string const& json);
 		std::vector<diagnostic_t> diagnostics_for (std::string const& uri);
+
+		// The diagnostics plus the document version the server reported them for (-1 when it reported none), read together.
+		struct snapshot_t
+		{
+			std::vector<diagnostic_t> diagnostics;
+			int version = -1;
+		};
+		snapshot_t snapshot (std::string const& uri);
+
+		// URIs that currently have at least one diagnostic, in sorted order.
+		std::vector<std::string> uris_with_diagnostics ();
 		void clear (std::string const& uri);
 
 		// Most severe (lowest number) severity among a URI's diagnostics, or 0 when there are none.
@@ -52,6 +63,7 @@ namespace lsp
 	private:
 		std::mutex _mutex;
 		std::map<std::string, std::vector<diagnostic_t>> _by_uri;
+		std::map<std::string, int> _version_by_uri;
 		update_cb_t _update_cb;
 	};
 }
