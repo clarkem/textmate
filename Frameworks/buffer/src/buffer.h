@@ -127,6 +127,15 @@ namespace ng
 		scope::context_t scope (size_t i, bool includeDynamic = true) const;
 		std::map<size_t, scope::scope_t> scopes (size_t from, size_t to) const;
 
+		struct semantic_token_span_t
+		{
+			size_t from;
+			size_t to;
+			std::string scope;
+		};
+		void set_semantic_tokens (std::vector<semantic_token_span_t> tokens);
+		void clear_semantic_tokens ();
+
 		std::map<size_t, std::string> symbols () const;
 		std::string symbol_at (size_t i) const;
 
@@ -234,6 +243,9 @@ namespace ng
 		std::shared_ptr<symbols_t>  _symbols;
 		std::shared_ptr<marks_t>    _marks;
 		std::shared_ptr<pairs_t>    _pairs;
+
+		std::vector<semantic_token_span_t> _semantic_tokens;
+		size_t _semantic_tokens_revision = SIZE_T_MAX;
 
 		friend struct spelling_t; // _scopes
 		friend struct symbols_t;  // _scopes

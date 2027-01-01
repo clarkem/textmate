@@ -29,6 +29,9 @@ extern std::string const kSettingsScopeAttributesKey;
 extern std::string const kSettingsSaveOnBlurKey;
 extern std::string const kSettingsAtomicSaveKey;
 
+extern std::string const kSettingsLSPEnabledKey;
+extern std::string const kSettingsLSPServersKey;
+
 extern std::string const kSettingsBinaryKey;
 extern std::string const kSettingsEncodingKey;
 extern std::string const kSettingsLineEndingsKey;

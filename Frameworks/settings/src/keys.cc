@@ -28,6 +28,9 @@ std::string const kSettingsScopeAttributesKey             = "scopeAttributes";
 std::string const kSettingsSaveOnBlurKey                  = "saveOnBlur";
 std::string const kSettingsAtomicSaveKey                  = "atomicSave";
 
+std::string const kSettingsLSPEnabledKey                  = "lspEnabled";
+std::string const kSettingsLSPServersKey                  = "lspServers";
+
 std::string const kSettingsBinaryKey                      = "binary";
 std::string const kSettingsEncodingKey                    = "encoding";
 std::string const kSettingsLineEndingsKey                 = "lineEndings";

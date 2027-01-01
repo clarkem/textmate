@@ -170,4 +170,127 @@ namespace lsp
 		}
 		return out;
 	}
+
+	namespace
+	{
+		bool parse_document_symbol (json::value_t const& v, document_symbol_t& out)
+		{
+			if(!v.is_object())
+				return false;
+
+			out = document_symbol_t{};
+			out.name = v["name"].str();
+			if(out.name.empty())
+				return false;
+
+			out.detail = v["detail"].str();
+			out.kind   = v["kind"].integer();
+
+			if(v.has("selectionRange") || v.has("range")) // DocumentSymbol (hierarchical)
+			{
+				out.range           = parse_range(v["range"]);
+				out.selection_range = v.has("selectionRange") ? parse_range(v["selectionRange"]) : out.range;
+				for(auto const& child : v["children"].array)
+				{
+					document_symbol_t parsed_child;
+					if(parse_document_symbol(child, parsed_child))
+						out.children.push_back(std::move(parsed_child));
+				}
+			}
+			else if(v.has("location")) // SymbolInformation (flat)
+			{
+				out.range           = parse_range(v["location"]["range"]);
+				out.selection_range = out.range;
+			}
+			return true;
+		}
+	}
+
+	std::vector<document_symbol_t> parse_document_symbols_response (std::string const& response_json)
+	{
+		std::vector<document_symbol_t> out;
+		json::value_t root;
+		if(!parse_response(response_json, root) || !root["result"].is_array())
+			return out;
+
+		for(auto const& v : root["result"].array)
+		{
+			document_symbol_t sym;
+			if(parse_document_symbol(v, sym))
+				out.push_back(std::move(sym));
+		}
+		return out;
+	}
+
+	std::vector<semantic_token_t> parse_semantic_tokens_response (std::string const& response_json, std::vector<std::string> const& token_types)
+	{
+		std::vector<semantic_token_t> out;
+		json::value_t root;
+		if(!parse_response(response_json, root) || !root["result"].is_object())
+			return out;
+
+		auto const& data = root["result"]["data"].array;
+		out.reserve(data.size() / 5);
+
+		int line = 0, start_char = 0;
+		for(size_t i = 0; i + 4 < data.size(); i += 5)
+		{
+			int const delta_line  = data[i].integer();
+			int const delta_start = data[i + 1].integer();
+			int const length      = data[i + 2].integer();
+			int const type_index  = data[i + 3].integer();
+			int const modifiers   = data[i + 4].integer();
+
+			if(delta_line < 0 || delta_start < 0 || length <= 0)
+				continue;
+
+			line       += delta_line;
+			start_char  = (delta_line == 0) ? (start_char + delta_start) : delta_start;
+
+			if(type_index < 0 || static_cast<size_t>(type_index) >= token_types.size())
+				continue;
+
+			semantic_token_t tok;
+			tok.line       = line;
+			tok.start_char = start_char;
+			tok.length     = length;
+			tok.type       = token_types[static_cast<size_t>(type_index)];
+			tok.modifiers  = modifiers;
+			out.push_back(std::move(tok));
+		}
+		return out;
+	}
+
+	std::string scope_for_semantic_token_type (std::string const& token_type)
+	{
+		static std::pair<char const*, char const*> const mapping[] = {
+			{ "namespace",     "entity.name.namespace" },
+			{ "type",          "entity.name.type" },
+			{ "class",         "entity.name.type.class" },
+			{ "enum",          "entity.name.type.enum" },
+			{ "interface",     "entity.name.type.interface" },
+			{ "struct",        "entity.name.type.struct" },
+			{ "typeParameter", "entity.name.type.parameter" },
+			{ "parameter",     "variable.parameter" },
+			{ "variable",      "variable.other" },
+			{ "property",      "variable.other.property" },
+			{ "enumMember",    "constant.other.enum" },
+			{ "function",      "entity.name.function" },
+			{ "method",        "entity.name.function.method" },
+			{ "macro",         "entity.name.function.preprocessor" },
+			{ "keyword",       "keyword" },
+			{ "comment",       "comment" },
+			{ "string",        "string" },
+			{ "number",        "constant.numeric" },
+			{ "regexp",        "string.regexp" },
+			{ "operator",      "keyword.operator" },
+		};
+
+		for(auto const& pair : mapping)
+		{
+			if(token_type == pair.first)
+				return pair.second;
+		}
+		return "";
+	}
 }

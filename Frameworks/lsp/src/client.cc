@@ -483,6 +483,8 @@ namespace lsp
 					"\"hover\":{\"contentFormat\":[\"markdown\",\"plaintext\"]},"
 					"\"definition\":{\"linkSupport\":true},"
 					"\"references\":{},"
+					"\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},"
+					"\"semanticTokens\":{\"requests\":{\"full\":true},\"tokenTypes\":[\"namespace\",\"type\",\"class\",\"enum\",\"interface\",\"struct\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"enumMember\",\"function\",\"method\",\"macro\",\"keyword\",\"comment\",\"string\",\"number\",\"regexp\",\"operator\"],\"tokenModifiers\":[],\"formats\":[\"relative\"]},"
 					"\"publishDiagnostics\":{\"relatedInformation\":false}"
 				"}}}";
 
@@ -509,8 +511,26 @@ namespace lsp
 			return false;
 		}
 
-		json::value_t const& sync = root["result"]["capabilities"]["textDocumentSync"];
+		json::value_t const& caps = root["result"]["capabilities"];
+		json::value_t const& sync = caps["textDocumentSync"];
 		int kind = sync.is_number() ? sync.integer() : sync["change"].integer();
+
+		json::value_t const& doc_sym = caps["documentSymbolProvider"];
+		bool supports_symbols = doc_sym.is_bool() ? doc_sym.flag() : doc_sym.is_object();
+
+		json::value_t const& sem = caps["semanticTokensProvider"];
+		bool supports_semantic = false;
+		std::vector<std::string> semantic_types;
+		if(sem.is_object())
+		{
+			json::value_t const& full = sem["full"];
+			supports_semantic = full.is_bool() ? full.flag() : full.is_object();
+			for(auto const& t : sem["legend"]["tokenTypes"].array)
+			{
+				if(t.is_string())
+					semantic_types.push_back(t.string);
+			}
+		}
 
 		{
 			std::lock_guard<std::mutex> lock(_mutex);
@@ -518,6 +538,9 @@ namespace lsp
 				return false;
 
 			_incremental = kind == 2;
+			_supports_document_symbols = supports_symbols;
+			_supports_semantic_tokens = supports_semantic && !semantic_types.empty();
+			_semantic_token_types = std::move(semantic_types);
 			_initialized = true;
 			enqueue_locked("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
 
@@ -704,6 +727,41 @@ namespace lsp
 		send_request("textDocument/references", params, [cb](std::string const& response){
 			if(cb)
 				cb(parse_locations_response(response));
+		});
+	}
+
+	bool client_t::supports_document_symbols () const
+	{
+		std::lock_guard<std::mutex> lock(_mutex);
+		return _supports_document_symbols;
+	}
+
+	bool client_t::supports_semantic_tokens () const
+	{
+		std::lock_guard<std::mutex> lock(_mutex);
+		return _supports_semantic_tokens;
+	}
+
+	void client_t::document_symbols (std::string const& uri, std::function<void(std::vector<document_symbol_t> const&)> cb)
+	{
+		std::string params = "{\"textDocument\":{\"uri\":\"" + json_escape(uri) + "\"}}";
+		send_request("textDocument/documentSymbol", params, [cb](std::string const& response){
+			if(cb)
+				cb(parse_document_symbols_response(response));
+		});
+	}
+
+	void client_t::semantic_tokens_full (std::string const& uri, std::function<void(std::vector<semantic_token_t> const&)> cb)
+	{
+		std::vector<std::string> legend;
+		{
+			std::lock_guard<std::mutex> lock(_mutex);
+			legend = _semantic_token_types;
+		}
+		std::string params = "{\"textDocument\":{\"uri\":\"" + json_escape(uri) + "\"}}";
+		send_request("textDocument/semanticTokens/full", params, [cb, legend = std::move(legend)](std::string const& response){
+			if(cb)
+				cb(parse_semantic_tokens_response(response, legend));
 		});
 	}
 

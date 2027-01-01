@@ -81,6 +81,10 @@ namespace lsp
 		void hover (std::string const& uri, position_t position, std::function<void(hover_t const&)> cb);
 		void definition (std::string const& uri, position_t position, std::function<void(std::vector<location_t> const&)> cb);
 		void references (std::string const& uri, position_t position, std::function<void(std::vector<location_t> const&)> cb);
+		void document_symbols (std::string const& uri, std::function<void(std::vector<document_symbol_t> const&)> cb);
+		void semantic_tokens_full (std::string const& uri, std::function<void(std::vector<semantic_token_t> const&)> cb);
+		bool supports_document_symbols () const;
+		bool supports_semantic_tokens () const;
 
 		// ===========
 		// = Generic =
@@ -143,6 +147,9 @@ namespace lsp
 		bool _initialized = false;
 		bool _stopping = false;
 		bool _incremental = false;
+		bool _supports_document_symbols = false;
+		bool _supports_semantic_tokens = false;
+		std::vector<std::string> _semantic_token_types;
 		std::map<std::string, open_document_t> _open_documents;
 		std::vector<std::chrono::steady_clock::time_point> _starts;
 

@@ -1351,7 +1351,8 @@ module Target
         required = required_targets(target, targets, include_self: true).map { |a| a[target[:arch]] }.compact
         test_files = test_files.sort.uniq
 
-        gen_cc   = File.join(target[:builddir], '_GenTest', target[:name], 'tests.cc')
+        test_ext = test_files.any? { |f| f.end_with?('.mm', '.m') } ? '.mm' : '.cc'
+        gen_cc   = File.join(target[:builddir], '_GenTest', target[:name], 'tests' + test_ext)
         test_exe = File.join(target[:builddir], '_Test', target[:name], 'test')
         runner   = File.join(target[:builddir], '.always-test-' + target[:name])
 
@@ -1366,7 +1367,7 @@ module Target
 
         include_dirs = required_targets(target, targets, include_self: true, include_weak: true).map { |a| include_dir(a) }.compact.sort.uniq
         config = target[:variables].merge(prelude: target[:prelude], inference: target[:inference], include: include_dirs)
-        compile_rule = CompileClang.new('.cc', '.cc', '.o').transform(gen_cc, config, target[:builddir])
+        compile_rule = CompileClang.new(test_ext, test_ext, '.o').transform(gen_cc, config, target[:builddir])
         compile_rule[:order_only] = [ *Array(compile_rule[:order_only]) ]
         rules << compile_rule
 

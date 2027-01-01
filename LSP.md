@@ -52,6 +52,17 @@ defaults delete com.macromates.TextMate lspServers
 - Malformed JSON or invalid entries are ignored without modifying the currently loaded table (logged via `NSLog` from `OakDocument.mm`).
 - Changes to `lspServers` are picked up when `SetupLanguageServerSupport()` runs (when a document syncs) if the JSON string differs from the previously applied value.
 
+## Per-Project `.tm_properties`
+
+Both keys can also be set per project (or per scope) in `.tm_properties`:
+
+```ini
+lspEnabled = false
+lspServers = '{"python": {"command": "pyright-langserver", "args": ["--stdio"]}}'
+```
+
+When present, `.tm_properties` `lspEnabled` takes precedence over the `NSUserDefaults` value, and `lspServers` overrides are loaded after the global defaults (defined as `kSettingsLSPEnabledKey` and `kSettingsLSPServersKey` in `Frameworks/settings/src/keys.h`).
+
 ## Built-in Language Servers
 
 Registered in `manager_t::manager_t()` (`Frameworks/lsp/src/manager.cc`) and matched from the document's root TextMate scope in `client_t::language_id_for_scope()` (`Frameworks/lsp/src/client.cc`). Root scopes match on whole scope segments (so `source.c` does not match `source.css` or `source.cs`).
@@ -94,6 +105,8 @@ Registered in `manager_t::manager_t()` (`Frameworks/lsp/src/manager.cc`) and mat
 - **Completion:** `complete:` queries the language server first and falls back to TextMate's built-in word completion.
 - **Go to Definition:** Bound to plain `F12` (and the `goToDefinition:` action) when a document has an active language server URI.
 - **Find References:** Bound to `Shift-F12` (and the `findReferences:` action) when a document has an active language server URI; jumps directly for a single result or shows a popup menu for multiple results.
+- **Document Symbols:** When the server advertises `documentSymbolProvider`, `OakDocument` requests `textDocument/documentSymbol` (hierarchical or flat) and serves those symbols from `enumerateSymbolsUsingBlock:` (feeding both the status bar symbol popup and the Symbol Chooser), falling back to TextMate grammar symbols when unavailable.
+- **Semantic Tokens:** When the server advertises `semanticTokensProvider.full`, `OakDocument` requests `textDocument/semanticTokens/full` and layers mapped TextMate scopes onto `ng::buffer_t::scopes()` (valid only for the matching buffer revision, so stale tokens are never drawn after edits).
 
 ## Related Source Files
 

@@ -193,9 +193,11 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 	// Language server sync (see “Language Server” below)
 	std::shared_ptr<lsp::client_t> _lspClient;
 	std::vector<lsp::client_t::text_change_t> _lspPendingChanges;
+	std::vector<std::pair<text::pos_t, std::string>> _lspSymbols;
 	NSString* _lspURI;
 	NSString* _lspLanguageID;
 	NSString* _lspWorkspaceRoot;
+	NSTimer* _lspRefreshTimer;
 	int _lspVersion;
 	BOOL _lspOpen;
 	BOOL _lspFullSyncNeeded;
@@ -1123,13 +1125,15 @@ static void* kDocumentEditedObserverContext = &kDocumentEditedObserverContext;
 // (zero-based line, UTF-16 column) and sent as one didChange per coalesced batch.
 // The LSP document version is our own counter: TextMate’s revision numbers go back in time on undo.
 
-static BOOL LanguageServerEnabled ()
+static BOOL LanguageServerEnabledForSettings (settings_t const& settings)
 {
+	if(settings.has(kSettingsLSPEnabledKey))
+		return settings.get(kSettingsLSPEnabledKey, true) ? YES : NO;
 	id value = [NSUserDefaults.standardUserDefaults objectForKey:@"lspEnabled"];
 	return value ? [value boolValue] : YES;
 }
 
-static void SetupLanguageServerSupport ()
+static void SetupLanguageServerSupport (settings_t const& settings)
 {
 	static dispatch_once_t onceToken;
 	dispatch_once(&onceToken, ^{
@@ -1147,7 +1151,7 @@ static void SetupLanguageServerSupport ()
 		});
 	});
 
-	// User overrides, e.g. {"python": {"command": "pyright-langserver", "args": ["--stdio"]}}
+	// Global user overrides, e.g. {"python": {"command": "pyright-langserver", "args": ["--stdio"]}}
 	static NSString* appliedConfiguration;
 	NSString* json = [NSUserDefaults.standardUserDefaults stringForKey:@"lspServers"];
 	if(json.length && ![json isEqualToString:appliedConfiguration])
@@ -1156,6 +1160,39 @@ static void SetupLanguageServerSupport ()
 		if(!lsp::manager_t::shared().load_config(to_s(json)))
 			NSLog(@"Ignoring malformed ‘lspServers’ setting (expected a JSON object mapping language ids to {command, args})");
 	}
+
+	// Per-project overrides from .tm_properties
+	if(settings.has(kSettingsLSPServersKey))
+	{
+		static std::string appliedProjectConfiguration;
+		std::string const projectJSON = settings.get(kSettingsLSPServersKey, "");
+		if(!projectJSON.empty() && projectJSON != appliedProjectConfiguration)
+		{
+			appliedProjectConfiguration = projectJSON;
+			if(!lsp::manager_t::shared().load_config(projectJSON))
+				NSLog(@"Ignoring malformed .tm_properties ‘lspServers’ setting (expected a JSON object mapping language ids to {command, args})");
+		}
+	}
+}
+
+static void FlattenDocumentSymbols (std::vector<lsp::document_symbol_t> const& symbols, size_t depth, std::vector<std::pair<text::pos_t, std::string>>& out)
+{
+	std::string prefix;
+	for(size_t i = 0; i < depth; ++i)
+		prefix += "\xE2\x80\x83"; // U+2003 EM SPACE (matches OakDocumentView symbol popup indentation)
+
+	for(auto const& sym : symbols)
+	{
+		text::pos_t const pos(std::max(0, sym.selection_range.start.line), std::max(0, sym.selection_range.start.character));
+		out.emplace_back(pos, prefix + sym.name);
+		if(!sym.children.empty())
+			FlattenDocumentSymbols(sym.children, depth + 1, out);
+	}
+}
+
+- (settings_t)lspSettings
+{
+	return settings_for_path(to_s(_virtualPath ?: _path), to_s(_fileType), to_s([_path stringByDeletingLastPathComponent] ?: _directory));
 }
 
 - (NSString*)languageServerURI           { return _lspOpen ? _lspURI : nil;           }
@@ -1164,7 +1201,7 @@ static void SetupLanguageServerSupport ()
 
 - (NSString*)languageServerStatus
 {
-	if(!LanguageServerEnabled())
+	if(!LanguageServerEnabledForSettings([self lspSettings]))
 		return nil;
 
 	if(_lspOpen && _lspClient)
@@ -1188,11 +1225,111 @@ static void SetupLanguageServerSupport ()
 	return nil;
 }
 
+- (void)lspScheduleMetadataRefresh
+{
+	if(!_lspOpen)
+		return;
+
+	[_lspRefreshTimer invalidate];
+	__weak OakDocument* weakSelf = self;
+	_lspRefreshTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:NO block:^(NSTimer*){
+		[weakSelf lspRefreshMetadata];
+	}];
+}
+
+- (void)lspRefreshMetadata
+{
+	_lspRefreshTimer = nil;
+	if(!_lspOpen || !_lspClient || !_buffer)
+		return;
+
+	if(_lspClient->state() != lsp::client_t::state_t::running)
+	{
+		// Wait until initialization completes before issuing symbol/token requests.
+		if(_lspClient->state() == lsp::client_t::state_t::starting)
+			[self lspScheduleMetadataRefresh];
+		return;
+	}
+
+	std::string const uri = to_s(_lspURI);
+	NSString* nsURI = _lspURI;
+	size_t const requestedRevision = _buffer->revision();
+	__weak OakDocument* weakSelf = self;
+
+	if(_lspClient->supports_document_symbols())
+	{
+		_lspClient->document_symbols(uri, [weakSelf, nsURI](std::vector<lsp::document_symbol_t> const& symbols){
+			std::vector<std::pair<text::pos_t, std::string>> flattened;
+			FlattenDocumentSymbols(symbols, 0, flattened);
+			dispatch_async(dispatch_get_main_queue(), ^{
+				OakDocument* strongSelf = weakSelf;
+				if(!strongSelf || !strongSelf->_lspOpen || ![strongSelf->_lspURI isEqualToString:nsURI])
+					return;
+				auto resolved = flattened;
+				if(strongSelf->_buffer)
+				{
+					ng::buffer_t& buf = *strongSelf->_buffer;
+					size_t const lineCount = buf.lines();
+					for(auto& pair : resolved)
+					{
+						if(pair.first.line < lineCount)
+						{
+							size_t const bol = buf.begin(pair.first.line);
+							size_t const eol = buf.eol(pair.first.line);
+							pair.first.column = lsp::utf16_to_byte_offset(buf.substr(bol, eol), static_cast<int>(pair.first.column));
+						}
+					}
+				}
+				strongSelf->_lspSymbols = std::move(resolved);
+			});
+		});
+	}
+
+	if(_lspClient->supports_semantic_tokens())
+	{
+		_lspClient->semantic_tokens_full(uri, [weakSelf, nsURI, requestedRevision](std::vector<lsp::semantic_token_t> const& tokens){
+			dispatch_async(dispatch_get_main_queue(), ^{
+				OakDocument* strongSelf = weakSelf;
+				if(!strongSelf || !strongSelf->_lspOpen || ![strongSelf->_lspURI isEqualToString:nsURI] || !strongSelf->_buffer)
+					return;
+				if(strongSelf->_buffer->revision() != requestedRevision)
+					return;
+
+				ng::buffer_t& buf = *strongSelf->_buffer;
+				size_t const lineCount = buf.lines();
+				std::vector<ng::buffer_t::semantic_token_span_t> spans;
+				spans.reserve(tokens.size());
+
+				for(auto const& tok : tokens)
+				{
+					if(tok.line < 0 || static_cast<size_t>(tok.line) >= lineCount || tok.length <= 0)
+						continue;
+
+					std::string const scope = lsp::scope_for_semantic_token_type(tok.type);
+					if(scope.empty())
+						continue;
+
+					size_t const bol = buf.begin(static_cast<size_t>(tok.line));
+					size_t const eol = buf.eol(static_cast<size_t>(tok.line));
+					std::string const lineText = buf.substr(bol, eol);
+					size_t const startByte = lsp::utf16_to_byte_offset(lineText, tok.start_char);
+					size_t const endByte   = lsp::utf16_to_byte_offset(lineText, tok.start_char + tok.length);
+					if(startByte < endByte)
+						spans.push_back({ bol + startByte, bol + endByte, scope });
+				}
+
+				buf.set_semantic_tokens(std::move(spans));
+			});
+		});
+	}
+}
+
 - (void)lspSync
 {
+	settings_t const settings = [self lspSettings];
 	NSString* language = nil;
 	NSString* uri      = nil;
-	if(LanguageServerEnabled() && self.isLoaded && _buffer && _path && _fileType)
+	if(LanguageServerEnabledForSettings(settings) && self.isLoaded && _buffer && _path && _fileType)
 	{
 		std::string const lang = lsp::client_t::language_id_for_scope(to_s(_fileType));
 		if(!lang.empty())
@@ -1207,7 +1344,7 @@ static void SetupLanguageServerSupport ()
 
 	if(!_lspOpen && uri)
 	{
-		SetupLanguageServerSupport();
+		SetupLanguageServerSupport(settings);
 
 		std::string const root = lsp::find_workspace_root(to_s(_path));
 		if(auto client = lsp::manager_t::shared().client_for(root, to_s(language)))
@@ -1220,7 +1357,9 @@ static void SetupLanguageServerSupport ()
 			_lspFullSyncNeeded  = NO;
 			_lspOpen            = YES; // before capturing the text: every later edit is collected
 			_lspPendingChanges.clear();
+			_lspSymbols.clear();
 			client->did_open(to_s(uri), to_s(language), _lspVersion, _buffer->substr(0, _buffer->size()));
+			[self lspScheduleMetadataRefresh];
 		}
 	}
 
@@ -1231,6 +1370,12 @@ static void SetupLanguageServerSupport ()
 {
 	if(!_lspOpen)
 		return;
+
+	[_lspRefreshTimer invalidate];
+	_lspRefreshTimer = nil;
+	_lspSymbols.clear();
+	if(_buffer)
+		_buffer->clear_semantic_tokens();
 
 	_lspClient->did_close(to_s(_lspURI));
 	_lspClient.reset();
@@ -1304,6 +1449,7 @@ static void SetupLanguageServerSupport ()
 
 	_lspPendingChanges.clear();
 	_lspFullSyncNeeded = NO;
+	[self lspScheduleMetadataRefresh];
 }
 
 // ==========================
@@ -1506,6 +1652,13 @@ static void SetupLanguageServerSupport ()
 
 - (void)enumerateSymbolsUsingBlock:(void(^)(text::pos_t const& pos, NSString* symbol))block
 {
+	if(_lspOpen && !_lspSymbols.empty())
+	{
+		for(auto const& pair : _lspSymbols)
+			block(pair.first, to_ns(pair.second));
+		return;
+	}
+
 	if(self.isLoaded && _buffer)
 	{
 		_buffer->wait_for_repair();

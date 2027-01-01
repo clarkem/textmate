@@ -292,7 +292,96 @@ namespace ng
 			}
 		}
 
+		if(_semantic_tokens_revision == _revision && !_semantic_tokens.empty())
+		{
+			size_t const rangeLen = to - from;
+			auto it = std::lower_bound(_semantic_tokens.begin(), _semantic_tokens.end(), from, [](semantic_token_span_t const& span, size_t pos){
+				return span.to <= pos;
+			});
+
+			for(; it != _semantic_tokens.end() && it->from < to; ++it)
+			{
+				size_t const rFrom = it->from > from ? it->from - from : 0;
+				size_t const rTo   = std::min(it->to, to) - from;
+				if(rFrom >= rTo || it->scope.empty())
+					continue;
+
+				auto scopeAt = [&](size_t offset) -> scope::scope_t {
+					auto up = scopes.upper_bound(offset);
+					return up == scopes.begin() ? scope::scope_t() : std::prev(up)->second;
+				};
+
+				if(rTo < rangeLen && scopes.find(rTo) == scopes.end())
+					scopes.emplace(rTo, scopeAt(rTo));
+				if(scopes.find(rFrom) == scopes.end())
+					scopes.emplace(rFrom, scopeAt(rFrom));
+
+				for(auto s = scopes.lower_bound(rFrom); s != scopes.end() && s->first < rTo; ++s)
+				{
+					if(s->second.empty() || s->second.back() != it->scope)
+						s->second.push_scope(it->scope);
+				}
+			}
+		}
+
 		return scopes;
+	}
+
+	void buffer_t::set_semantic_tokens (std::vector<semantic_token_span_t> tokens)
+	{
+		std::vector<semantic_token_span_t> filtered;
+		filtered.reserve(tokens.size());
+		size_t const maxSize = size();
+		for(auto& tok : tokens)
+		{
+			if(tok.from < tok.to && tok.to <= maxSize && !tok.scope.empty())
+				filtered.push_back(std::move(tok));
+		}
+		std::sort(filtered.begin(), filtered.end(), [](semantic_token_span_t const& a, semantic_token_span_t const& b){
+			return a.from != b.from ? a.from < b.from : a.to < b.to;
+		});
+
+		size_t dirtyFrom = maxSize, dirtyTo = 0;
+		if(!_semantic_tokens.empty())
+		{
+			dirtyFrom = std::min(dirtyFrom, _semantic_tokens.front().from);
+			for(auto const& tok : _semantic_tokens)
+				dirtyTo = std::max(dirtyTo, tok.to);
+		}
+		if(!filtered.empty())
+		{
+			dirtyFrom = std::min(dirtyFrom, filtered.front().from);
+			for(auto const& tok : filtered)
+				dirtyTo = std::max(dirtyTo, tok.to);
+		}
+
+		_semantic_tokens = std::move(filtered);
+		_semantic_tokens_revision = _revision;
+
+		dirtyFrom = std::min(dirtyFrom, maxSize);
+		dirtyTo   = std::min(dirtyTo, maxSize);
+		if(dirtyFrom < dirtyTo)
+			did_parse(dirtyFrom, dirtyTo);
+	}
+
+	void buffer_t::clear_semantic_tokens ()
+	{
+		if(_semantic_tokens.empty())
+			return;
+
+		size_t const maxSize = size();
+		size_t dirtyFrom = _semantic_tokens.front().from;
+		size_t dirtyTo   = 0;
+		for(auto const& tok : _semantic_tokens)
+			dirtyTo = std::max(dirtyTo, tok.to);
+
+		_semantic_tokens.clear();
+		_semantic_tokens_revision = SIZE_T_MAX;
+
+		dirtyFrom = std::min(dirtyFrom, maxSize);
+		dirtyTo   = std::min(dirtyTo, maxSize);
+		if(dirtyFrom < dirtyTo)
+			did_parse(dirtyFrom, dirtyTo);
 	}
 
 	// =============

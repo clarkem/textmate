@@ -1,5 +1,6 @@
 #import "LSPPreferences.h"
 #import "Keys.h"
+#import <OakAppKit/NSImage Additions.h>
 #import <OakAppKit/OakUIConstructionFunctions.h>
 
 @interface LSPPreferences () <NSTextViewDelegate>
@@ -12,7 +13,7 @@
 @implementation LSPPreferences
 - (id)init
 {
-	if(self = [super initWithNibName:nil label:@"Language Servers" image:[NSImage imageNamed:NSImageNameAdvanced]])
+	if(self = [super initWithNibName:nil label:@"Language Servers" image:[NSImage imageNamed:@"Language Servers" inSameBundleAsClass:[self class]]])
 	{
 		self.defaultsProperties = @{
 			@"lspEnabled": kUserDefaultsLSPEnabledKey,
